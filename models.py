@@ -100,6 +100,12 @@ class SearchDocument(models.Model):
     #: Stored result-row fields (verdict §18.4): one query per result page,
     #: no N+1 hydration hop in a split topology.
     card = models.JSONField(default=dict, blank=True)
+    #: ``card`` carries ``image`` / ``images`` refs copied from the source
+    #: entity, which owns the CDN claim. This index claims nothing: a claim
+    #: here would keep media alive after its owner deleted it.
+    CDN_EXEMPT_FIELDS = {
+        "card": "derived projection of the source entity's card; the source entity holds the claim",
+    }
 
     # --- bookkeeping: the Projection guarantees, borrowed by name --------------
     source_seq = models.BigIntegerField(default=0)

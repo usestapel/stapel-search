@@ -966,6 +966,15 @@ cron-driven deployment adds `stapel_search.W003` to `SILENCED_SYSTEM_CHECKS`.
 `lag_seconds` and a `stale_reason`. Target freshness is **≤ 5s** from source
 commit to visibility, asserted in `e2e/run_e2e.py`.
 
+### CDN claims (0.18.5)
+
+The index claims no media. `SearchDocument.card` holds `image` / `images`
+refs copied from the source entity, which owns the claim; the field is
+declared in `CDN_EXEMPT_FIELDS` so stapel-core's `cdn_claims_audit` and the
+E003 check stay clean. Upgrading needs no sweep pause and no
+`cdn_claims_sync`. Do not turn `card` into a `CdnRef*` field: a claim here
+would keep media alive after its owner deleted it.
+
 ### Testing
 
 Behaviour that cannot be faked is tested against a real server or skipped,
