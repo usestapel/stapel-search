@@ -4,6 +4,18 @@ All notable changes to stapel-search are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.18.5] — 2026-12-16
+
+Patch. No migration, no API change (`docs/schema.json` is unchanged), no
+consumer edit. Requires stapel-core 0.105.0.
+
+- **`SearchDocument.card` is declared exempt from CDN claims**
+  (`CDN_EXEMPT_FIELDS`): it is a derived copy of the source entity's card, and
+  its `image` / `images` refs are claimed by the entity that owns them.
+  Declaring it keeps stapel-core's `cdn_claims_audit` (and the E003 boot check)
+  clean. No other model in this module holds a ref; nothing here claims.
+- No upgrade step: the module claims nothing, so no `cdn_claims_sync` is needed.
+
 ## [0.18.4] — 2026-11-20
 
 Patch. No migration, no consumer edit. Requires stapel-core 0.99.1.
