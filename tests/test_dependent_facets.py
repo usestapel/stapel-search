@@ -125,7 +125,7 @@ def vocabulary():
     register_vocabulary_resolver(None)
 
 
-def _index():
+def _index(path=("cars",)):
     from stapel_search.services import index_documents
     from stapel_search.testing import _document, _feature
 
@@ -137,7 +137,7 @@ def _index():
                 title=key,
                 card={"title": key},
                 category_id="cars",
-                category_path=("cars",),
+                category_path=path,
                 features={
                     "brand": _feature("ref_select", [BRANDS[model]]),
                     "model": _feature("ref_select", [model]),
@@ -340,3 +340,50 @@ def test_an_unrecognised_mode_is_an_error_rather_than_a_silent_default():
         findings = check_dependent_facets(None)
     errors = [f for f in findings if isinstance(f, CheckError)]
     assert [f.id for f in errors] == ["stapel_search.E006"], findings
+
+
+# ── (g) borrowed axes: uncounted is not zero coverage ───────────────────────
+
+
+def _borrowed_leaf():
+    """make -> model, plus an independent axis that no document fills."""
+    make, model = _brand_then_model()
+    make["name"], model["name"] = "Make name", "Model name"
+    trim = _feature_def(
+        "trim", "ref_select", 3,
+        optionsRef={"vocabulary": "autocatalog", "level": "Trim"},
+    )
+    trim["name"] = "Trim name"
+    return [make, model, trim]
+
+
+def test_a_gated_borrowed_group_keeps_its_name(conformance, vocabulary):
+    """A branch page borrows its axes from the leaves, and borrowed axes face
+    the coverage floor. A gated one was never counted, so the floor has
+    nothing to say about it; an ungated axis that really is empty still
+    goes."""
+    from stapel_core.comm.registry import function_registry
+
+    from stapel_search.services import search
+
+    _register(_borrowed_leaf())
+    try:
+        _index(path=("transport", "cars"))
+        answer = search({"type": DOC_TYPE, "category": "transport"})
+        assert answer["facet_meta"]["plan"] == "evidence"
+        assert answer["facets"]["model"] == {}
+        label = answer["facet_labels"]["model"]
+        assert label["gated"] is True
+        assert label["depends_on"] == "brand"
+        assert label["label"] == "Model name"
+        assert label["vocabulary"] == "autocatalog"
+        assert label["level"] == "Model"
+        withheld = [row["slug"] for row in answer["facet_meta"]["withheld"]]
+        assert "model" not in withheld
+        # The control: counted, empty, withheld — exactly as before.
+        assert withheld == ["trim"]
+        assert "trim" not in answer["facets"]
+        assert "trim" not in answer["facet_labels"]
+    finally:
+        function_registry._providers.pop("categories.features", None)
+        function_registry._schemas.pop("categories.features", None)
