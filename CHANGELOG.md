@@ -4,9 +4,9 @@ All notable changes to stapel-search are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.18.6] — 2026-12-23
 
-No new migration, no API change.
+Patch. No new migration, no API change.
 
 ### Fixed
 
@@ -32,12 +32,22 @@ No new migration, no API change.
 
 ### Upgrade note
 
+- **Search results change for hosts with query understanding enabled.** With
+  `STAPEL_SEARCH["QUERY_UNDERSTANDING"]` on, resolution of vocabulary terms
+  takes effect for the first time: recognised words become applied filters, and
+  each search makes vocabulary lookup calls. Until this release every lookup
+  failed validation and the feature was silently degraded. Filters recognised
+  from a category's own options did not depend on the lookup.
 - `facet_meta.withheld` no longer lists gated groups, and their entries in
   `facet_labels` now carry their name and vocabulary address.
 - A custom `UNDERSTANDING_MATCH_FUNCTION` no longer receives `language`.
 - If 0002 completed without `pg_trgm`, installing the extension later does not
   create the trigram index. Run `CREATE INDEX IF NOT EXISTS
   search_doc_trgm_idx ON search_document USING gin (text_plain gin_trgm_ops);`.
+- If the database role may not create the `pg_trgm` extension, the migration now
+  completes without the trigram index; the system check `stapel_search.E003` is
+  an Error, so the next `manage.py migrate` and `check` exit 1 until the
+  extension exists. Create the index with the statement above.
 - The test suite now needs `stapel-vocabularies` installed.
 
 ## [0.18.5] — 2026-12-16

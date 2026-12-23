@@ -11,7 +11,7 @@ package standard lives in the stapel workspace
 git clone https://github.com/usestapel/stapel-search.git && cd stapel-search
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[all]" || pip install -e .
-pip install pytest pytest-django ruff
+pip install pytest pytest-django ruff "stapel-vocabularies>=0.4,<1"
 ./setup-hooks.sh   # enables the ruff pre-commit/pre-push hooks
 ```
 
