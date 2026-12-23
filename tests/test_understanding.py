@@ -243,7 +243,7 @@ def test_ref_select_goes_through_the_match_function():
     assert name == "vocabularies.match"
     assert sent["vocabulary"] == "phone-models"
     assert sent["level"] == "model"
-    assert sent["language"] == "ru"
+    assert "language" not in sent
     assert "min_score" in sent
 
 
@@ -587,3 +587,50 @@ def test_a_union_slug_costs_what_one_dictionary_costs():
     )
 
     assert len(union.calls) == len(single.calls)
+
+
+@on
+def test_the_match_payload_passes_the_installed_callees_schema():
+    """Through the real ``comm.call``, which validates against the schema
+    ``stapel-vocabularies`` ships and registers for its own Function. A mock
+    seam accepts any key; that schema refuses unknown ones."""
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    from stapel_core.comm import register_function
+    from stapel_core.comm.registry import function_registry
+
+    # Located rather than imported: the package is not in INSTALLED_APPS.
+    spec = importlib.util.find_spec("stapel_vocabularies")
+    assert spec is not None, "test dependency stapel-vocabularies is missing"
+    root = Path(spec.submodule_search_locations[0])
+    schema = json.loads(
+        (root / "schemas/functions/vocabularies.match.json").read_text("utf-8")
+    )
+    received = []
+
+    def provider(payload):
+        received.append(payload)
+        return {
+            "matched": True,
+            "code": "iphone-17",
+            "label": "iPhone 17",
+            "score": 1.0,
+            "method": "exact",
+        }
+
+    function_registry._providers.pop("vocabularies.match", None)
+    function_registry._schemas.pop("vocabularies.match", None)
+    register_function("vocabularies.match", provider, schema=schema)
+    try:
+        out = extract("айфон 17", language="ru", plan=PLAN, vector=no_vector)
+    finally:
+        function_registry._providers.pop("vocabularies.match", None)
+        function_registry._schemas.pop("vocabularies.match", None)
+
+    assert "understanding_match" not in out.degraded
+    assert received, "the payload never reached the provider"
+    assert [(chip.slug, chip.value) for chip in out.filters] == [
+        ("model", "iphone-17")
+    ]

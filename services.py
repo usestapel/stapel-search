@@ -2036,12 +2036,13 @@ def search(params, *, accept_language: str = "", audience: str = "anonymous") ->
     # chip row and the rail by — so the server withholds by exactly the
     # measure the two client surfaces already rank by.
     #
-    # Three things are deliberately exempt:
+    # Four things are deliberately exempt:
     #  - a slug the QUERIED CATEGORY authored (`plan.evidence` holds only the
     #    borrowed ones). A closed option set answering with its zeros is a
     #    shipped decision, not an accident;
     #  - a slug the reader has already filtered on — withholding that group
     #    leaves the filter applied with no control to undo it;
+    #  - a gated dependent group — it was not counted, which is not zero;
     #  - everything, when FACET_MIN_COVERAGE is 0.
     withheld: list[dict] = []
     # The plan BEFORE the group prune below, kept because the range half of
@@ -2058,7 +2059,10 @@ def search(params, *, accept_language: str = "", audience: str = "anonymous") ->
         denominator = facet_result.candidates
         if floor > 0 and denominator > 0:
             for slug in plan.evidence:
-                if slug in q.facets:
+                if slug in q.facets or slug in gated:
+                    # A gated group was never counted, so it has no coverage
+                    # to measure. Read as zero, it lost its name and address
+                    # here and still came back below, present and empty.
                     continue
                 values = facet_result.counts.get(slug) or {}
                 if len(values) >= bucket_limit(plan, slug):
