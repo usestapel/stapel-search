@@ -4,6 +4,42 @@ All notable changes to stapel-search are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+No new migration, no API change.
+
+### Fixed
+
+- **A gated dependent group keeps its name.** A group waiting for its parent's
+  choice is not counted, and on a widened (`facet_meta.plan: "evidence"`) plan
+  the coverage floor read that as zero coverage: it listed the group in
+  `facet_meta.withheld` and stripped `label`, `vocabulary`, `level` and option
+  names, while the group still came back in `facets` — so a client printed the
+  raw key. The floor now skips gated groups.
+- **Query understanding can resolve vocabulary terms.** The
+  `vocabularies.match` payload carried `language`, which no released
+  `stapel-vocabularies` (0.2.0 – 0.4.5) declares; its schema refuses unknown
+  keys, so every lookup failed and the answer carried
+  `degraded: ["understanding_match"]`. The key is no longer sent. Nothing that
+  worked is lost: the callee takes no language and matches a term's code and
+  canonical label.
+- **Migration 0002 survives a refused `pg_trgm`.** A failed
+  `CREATE EXTENSION` aborted the transaction, so the fallback it was caught for
+  never ran and `migrate` failed. The extension and the trigram index now each
+  run in a savepoint. This edits an existing migration and changes failure
+  handling only: a database that already applied 0002 does not run it again,
+  and a database with the extension ends up with the same schema as before.
+
+### Upgrade note
+
+- `facet_meta.withheld` no longer lists gated groups, and their entries in
+  `facet_labels` now carry their name and vocabulary address.
+- A custom `UNDERSTANDING_MATCH_FUNCTION` no longer receives `language`.
+- If 0002 completed without `pg_trgm`, installing the extension later does not
+  create the trigram index. Run `CREATE INDEX IF NOT EXISTS
+  search_doc_trgm_idx ON search_document USING gin (text_plain gin_trgm_ops);`.
+- The test suite now needs `stapel-vocabularies` installed.
+
 ## [0.18.5] — 2026-12-16
 
 Patch. No migration, no API change (`docs/schema.json` is unchanged), no

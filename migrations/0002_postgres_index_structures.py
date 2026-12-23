@@ -19,12 +19,16 @@ Postgres offerings. If it fails, the migration does NOT fail the deploy —
 it logs, and ``stapel_search.E003`` reports the missing extension at every
 ``manage.py check`` from then on. A loud, repeated, actionable check beats
 a deploy that cannot proceed, and beats silence in both directions.
+
+The two statements that may fail that way each run in a savepoint: on
+PostgreSQL a failed statement aborts the whole transaction, so catching the
+Python exception alone would not let the migration continue.
 """
 from __future__ import annotations
 
 import logging
 
-from django.db import migrations
+from django.db import migrations, transaction
 
 logger = logging.getLogger(__name__)
 
@@ -69,9 +73,11 @@ _DROP = (
 def forwards(apps, schema_editor):
     if schema_editor.connection.vendor != "postgresql":
         return
+    alias = schema_editor.connection.alias
     with schema_editor.connection.cursor() as cursor:
         try:
-            cursor.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+            with transaction.atomic(using=alias):
+                cursor.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
         except Exception as exc:  # noqa: BLE001 - privilege, not correctness
             logger.warning(
                 "stapel-search: could not create the pg_trgm extension (%s). The "
@@ -83,10 +89,21 @@ def forwards(apps, schema_editor):
         for statement in _COLUMNS:
             cursor.execute(statement)
         for statement in _INDEXES:
-            try:
+            # Only the trigram index may be skipped: it needs the extension.
+            # A failure of any other index fails the migration.
+            if "gin_trgm_ops" not in statement:
                 cursor.execute(statement)
-            except Exception as exc:  # noqa: BLE001 - trgm index needs the extension
-                logger.warning("stapel-search: index not created (%s): %s", statement, exc)
+                continue
+            try:
+                with transaction.atomic(using=alias):
+                    cursor.execute(statement)
+            except Exception as exc:  # noqa: BLE001 - needs the extension
+                logger.warning(
+                    "stapel-search: index not created (%s). After installing "
+                    "pg_trgm, create it by hand: %s;",
+                    exc,
+                    statement,
+                )
 
 
 def backwards(apps, schema_editor):
