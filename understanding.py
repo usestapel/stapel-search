@@ -426,7 +426,6 @@ def _vocabulary_rung(
                             "vocabulary": vocabulary,
                             "level": level,
                             "text": text,
-                            "language": language,
                             "min_score": floor,
                         },
                     )
