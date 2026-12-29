@@ -308,9 +308,6 @@ class SearchQuery:
     limit: int = 24
     cursor: Cursor | None = None
     direction: str = "next"
-    #: The instant ``freshness_decay`` measures ages from; see ``Cursor.as_of``.
-    #: Not part of what was asked, so two parses of one request compare equal.
-    as_of: float | None = field(default=None, compare=False)
     #: Scorer slugs active for this query's sort.
     scorers: tuple[str, ...] = ()
     #: WHO is asking — ``anonymous`` | ``owner`` | ``staff``, the audience axis
@@ -324,6 +321,10 @@ class SearchQuery:
     #: grid, because the only safe answer to "who is this?" when nobody said
     #: is "a stranger".
     audience: str = "anonymous"
+    #: The instant ``freshness_decay`` measures ages from; see ``Cursor.as_of``.
+    #: Not part of what was asked: left out of comparison and of ``repr``, and
+    #: last, so positional construction is what it was.
+    as_of: float | None = field(default=None, compare=False, repr=False)
 
     def without_facet(self, slug: str) -> "SearchQuery":
         """This query with *slug*'s own filter removed — drill-down semantics.

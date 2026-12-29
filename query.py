@@ -22,7 +22,10 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import math
 import time
+from datetime import datetime
+from decimal import Decimal
 from typing import Any, Mapping
 
 from .dto import Cursor, GeoFilter, RangeFilter, SearchQuery
@@ -63,25 +66,95 @@ def encode_cursor(cursor: Cursor) -> str:
     return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
 
 
+#: How far ahead of this host's clock an anchor's may be. A walk is served by
+#: several hosts, and replacing the clock of one that is slightly ahead would
+#: move every score under the anchor.
+CLOCK_SKEW_SECONDS = 300.0
+
+
 def decode_cursor(raw: str) -> Cursor:
+    """The one reader of an anchor. It arrives from the client, so whatever is
+    wrong with it leaves here as a bad request."""
     if not raw:
         raise SearchValidationError(ERR_400_BAD_CURSOR)
     padded = raw + "=" * (-len(raw) % 4)
     try:
         payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        _require(isinstance(payload, dict))
+        key = payload["k"]
+        _require(type(key) in (str, int))
+        offset = payload.get("o")
+        offset = 0 if offset is None else offset
+        _require(type(offset) is int and offset >= 0)
         as_of = payload.get("t")
         if as_of is not None:
-            # Never ahead of the clock: an age is measured back from it.
-            as_of = float(as_of)
-            if not 0.0 <= as_of <= time.time():
-                as_of = time.time()
+            _require(type(as_of) in (int, float) and math.isfinite(as_of) and as_of >= 0)
+            now = time.time()
+            # A far future clock would age every document past what
+            # ``freshness_decay`` can express.
+            as_of = float(as_of) if as_of <= now + CLOCK_SKEW_SECONDS else now
         return Cursor(
-            sort_value=payload["v"],
-            doc_key=str(payload["k"]),
-            offset=int(payload.get("o") or 0),
+            sort_value=_cursor_value(payload["v"]),
+            doc_key=_cursor_text(str(key)),
+            offset=offset,
             as_of=as_of,
         )
-    except (KeyError, ValueError, TypeError, binascii.Error, UnicodeDecodeError):
+    except (
+        KeyError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        RecursionError,
+        binascii.Error,
+    ):
+        raise SearchValidationError(ERR_400_BAD_CURSOR) from None
+
+
+def _require(condition: bool) -> None:
+    if not condition:
+        raise ValueError("not an anchor")
+
+
+def _cursor_text(value: str) -> str:
+    # Neither a NUL nor a lone surrogate can be sent to a database.
+    _require("\x00" not in value)
+    value.encode("utf-8")
+    return value
+
+
+def _cursor_scalar(value):
+    if isinstance(value, str):
+        return _cursor_text(value)
+    if value is not None:
+        _require(type(value) in (int, float) and math.isfinite(value))
+    return value
+
+
+def _cursor_value(value):
+    """A scalar, or the composite :func:`_shared.banded_sort_value` builds."""
+    if not isinstance(value, list):
+        return _cursor_scalar(value)
+    _require(len(value) == 4 and value[0] == "b")
+    _require(all(type(part) is int and 0 <= part < 2**31 for part in value[1:3]))
+    return [*value[:3], _cursor_scalar(value[3])]
+
+
+def _require_sort_value(sort: str, value) -> None:
+    """Refuse an anchor whose value *sort* cannot be compared with."""
+    from .backends._shared import split_sort_value
+
+    base = split_sort_value(value)[2]
+    if base is None:
+        return
+    try:
+        if sort == "newest":
+            datetime.fromisoformat(base)
+        elif sort in ("price_asc", "price_desc"):
+            price = Decimal(str(base))
+            _require(price.is_finite() and abs(price) < Decimal("1e30"))
+        else:
+            _require(math.isfinite(float(base)))
+    except (ValueError, TypeError, ArithmeticError):
         raise SearchValidationError(ERR_400_BAD_CURSOR) from None
 
 
@@ -417,6 +490,8 @@ def parse_query(
         # one explicit shared limit is what makes the engines interchangeable
         # instead of "interchangeable until page 40".
         raise SearchValidationError(ERR_400_WINDOW_EXCEEDED, window=window)
+    if cursor is not None:
+        _require_sort_value(sort, cursor.sort_value)
 
     return SearchQuery(
         doc_type=doc_type,

@@ -26,6 +26,9 @@ Patch. No new migration, no settings change, the same response keys.
   page of the same plain-text answer as the first one.
 - An anchor past the end no longer raises `count` to its offset when the
   backend's total is exact.
+- Anything wrong with an anchor is a 400. Some shapes answered 500 or 503
+  before: a number out of range, very deep JSON, a value the sort cannot
+  compare with.
 
 ### Upgrade
 
@@ -35,16 +38,23 @@ No action. A host notices:
   query with enough stemmed matches now returns only those: a smaller `count`,
   and weak matches no longer appear on any page;
 - `next_anchor` is a different opaque string: it carries the first page's
-  clock, and scores through a walk are measured at it;
+  clock, and scores through a walk are measured at it. An anchor's clock is
+  honoured up to 300 s ahead of the host serving the page, so hosts may differ
+  by that much;
+- `SearchQuery` and `Cursor` have an optional `as_of` as their last field;
 - an anchor issued by 0.18.8 still works. It resumes after the row it names, as
   that row sorts at the time of the request (at its recorded value if the row
-  has left the index), for one statement more. One issued inside a widened walk
-  of a query that is no longer widened continues with the stemmed matches that
-  sort after it.
+  has left the index). One issued inside a widened walk of a query that is no
+  longer widened continues with the stemmed matches that sort after it. On 20
+  equal documents, `limit=3`, a page from an anchor without a clock sends more
+  statements than one from a 0.18.9 anchor: 8 against 7 for a stemmed query,
+  16 against 14 for a widened one;
 
 ### Measured
 
-PostgreSQL 16.15, 20,000 documents of about 200 characters, default settings,
+PostgreSQL 16.15, one corpus of 20,000 documents (a two-word title and 25
+random seven-letter words; `bicycle` heads 7, `bicyclette` 80, `phone` about
+2,000; `bicycel` is the misspelled word), default settings,
 `search()` in one process, median of 7 runs; statements and SQL time,
 0.18.8 → 0.18.9:
 
@@ -58,9 +68,10 @@ PostgreSQL 16.15, 20,000 documents of about 200 characters, default settings,
 | a misspelled word, `limit=2`, page 2 | 10 → 12 | 13.8 → 15.4 |
 | no words, `limit=24` | 5 → 5 | 24.8 → 25.4 |
 
-The misspelled word's second page was empty on 0.18.8 (rows skipped by the
+On this corpus the misspelled word's second page was empty on 0.18.8 (rows skipped by the
 rounded anchor); it now sends the statement that reads its rows, and one that
-counts the stemmed matches.
+counts the stemmed matches. The difference in statements on that row depends on
+the data: another corpus gave 11 → 12.
 
 ### Not fixed
 

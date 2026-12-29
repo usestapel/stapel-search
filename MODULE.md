@@ -304,7 +304,10 @@ may prove more than the first one did.
 
 **The anchor carries the clock.** `freshness_decay` reads the time, so the
 first page's instant travels in the opaque anchor and every page of one walk
-is scored at it. An anchor issued before 0.18.9 has no clock and a rounded
+is scored at it, on whichever host serves the page: a clock up to
+`CLOCK_SKEW_SECONDS` (300) ahead of the host's own is kept, one further ahead
+is replaced by it. `decode_cursor` is the only reader of an anchor and
+refuses a malformed one as a bad request. An anchor issued before 0.18.9 has no clock and a rounded
 score or distance; it resumes after the row it names, as that row sorts now,
 or at its recorded value when that row has left the index.
 

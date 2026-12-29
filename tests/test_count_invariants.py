@@ -400,3 +400,83 @@ def test_a_document_hidden_mid_walk_is_not_returned(corpus):
     remove_documents(DOC_TYPE, sorted(remaining))
     after = _query(q="bicycel", limit="100", anchor=first["next_anchor"])
     assert not {item["key"] for item in after["items"]} & remaining
+
+
+# -- anchors against the SQL --------------------------------------------------
+
+
+@pytest.mark.parametrize("limit", (1, 2, 3))
+def test_scores_closer_than_a_double_holds_page_cleanly(source, settings, limit):
+    """With only ``freshness_decay`` scoring and no words the sum is
+    ``numeric``; any other built-in term makes it a double. A long half-life puts rows published microseconds apart
+    closer than the anchor's float can tell, so the page must be ordered by
+    what the anchor is compared as."""
+    settings.STAPEL_SEARCH = {
+        "SCORERS": {"promotion_boost": None, "popularity": None, "geo_decay": None}
+    }
+    register_scorer(
+        Scorer("freshness_decay", 0.3, "search.scorer.freshness", {"half_life_days": 1000000})
+    )
+    recent = datetime.now(timezone.utc) - timedelta(days=1)
+    keys = [f"t{n}" for n in range(9)]
+    _index(
+        *[_row(k, "bicycle", published_at=recent + timedelta(microseconds=int(k[1])))
+          for k in keys]
+    )
+    assert sorted(_keys(_walk(limit=limit, sort="relevance"))) == keys
+
+
+@pytest.mark.parametrize("limit", (1, 2, 3))
+def test_a_rounded_banded_anchor_keeps_its_match_rank(source, limit):
+    """Signals lead the order, so a resumed anchor must keep their count."""
+    _index(*[_row(f"t{n}", "bicycle", color="red" if n % 2 else "blue") for n in range(9)])
+    q = dataclasses.replace(
+        parse_query({"type": DOC_TYPE, "q": "bicycle", "limit": "100"}),
+        signals=(("color", "red"),),
+    )
+    backend = get_backend()
+    hits = backend.query(q).hits
+    assert [h.match_count for h in hits] == [1] * 4 + [0] * 5
+    for position, hit in enumerate(hits):
+        rank, matches, base = hit.sort_value[1], hit.sort_value[2], hit.sort_value[3]
+        anchor = Cursor(
+            sort_value=["b", rank, matches, round(base, 6)], doc_key=hit.key,
+            offset=position + 1,
+        )
+        page = backend.query(dataclasses.replace(q, cursor=anchor, limit=limit))
+        assert [h.key for h in page.hits] == [h.key for h in hits[position + 1 :][:limit]]
+
+
+def test_an_anchor_naming_a_hidden_row_does_not_read_it(source):
+    """The row's current score must not place the page: it would tell the
+    caller where a document nobody may see ranks."""
+    from stapel_search.models import SearchDocument
+
+    keys = [f"t{n}" for n in range(6)]
+    _index(*[_row(k, "bicycle") for k in keys], _row("secret", "bicycle"))
+    first = _query(q="bicycle", limit="100")
+    score = next(i["score"] for i in first["items"] if i["key"] == "secret")
+    remove_documents(DOC_TYPE, ["secret"])
+    anchor = encode_cursor(Cursor(sort_value=score, doc_key="secret", offset=4))
+    expected = _keys([_query(q="bicycle", limit="100", anchor=anchor)])
+    SearchDocument.objects.filter(doc_key="secret").update(boost=5.0)
+    assert _keys([_query(q="bicycle", limit="100", anchor=anchor)]) == expected
+    SearchDocument.objects.filter(doc_key="secret").update(boost=-1.0)
+    assert _keys([_query(q="bicycle", limit="100", anchor=anchor)]) == expected
+
+
+def test_a_withdrawn_extraction_past_the_end_is_still_withdrawn(mislabelled, brand_schema):
+    mislabelled.reindex(
+        documents=[
+            _at(f"m{n}", CENTER, day=1, title="apple pie recipe book",
+                features={"brand": _feature("string", "nokia")})
+            for n in range(5)
+        ]
+    )
+    params = {"category": "electronics/phones", "q": "apple", "lang": "ru"}
+    anchor = encode_cursor(Cursor(sort_value=-1.0, doc_key="zzz", offset=50))
+    with _settings(QUERY_UNDERSTANDING=True):
+        answer = _query(anchor=anchor, **params)
+    assert answer["items"] == []
+    assert answer["count"] == 5
+    assert "understanding_withdrawn" in answer["degraded"]
