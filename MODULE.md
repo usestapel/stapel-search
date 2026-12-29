@@ -438,7 +438,17 @@ number of statements.
 `search_doc_trgm_idx` GIN index) with `word_similarity() >= TRIGRAM_SIMILARITY`
 beside it as the exact test. The operator takes its floor from
 `pg_trgm.word_similarity_threshold`, which the backend sets for its own
-transaction and puts back. The index only helps as far as it can exclude rows:
+transaction and puts back.
+
+**It is matched once per search.** `search()` holds `search_scope()` open (an
+optional verb); inside it the backend resolves the similarity matches under the
+filters no statement drops (type, visibility, language, owner, category, geo)
+and passes their ids to the statements, which keep all their own filters. The
+service turns this off when facet or range filters narrow every statement, since
+matching without them would read more rows; above 20,000 matches the predicate
+stays in the statements.
+
+The index only helps as far as it can exclude rows:
 a small table is still read whole, and a low threshold over long texts matches
 a large share of any corpus, where one evaluation stays slow. `pg_trgm` is looked up once per process and
 database; `backends.reset_backend_cache()` forgets the answer.

@@ -4,6 +4,40 @@ All notable changes to stapel-search are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.18.8] — 2026-12-29
+
+Patch. No new migration, no API or settings change, same results.
+
+### Fixed
+
+- **A widened search matches by similarity once.** The page, the counts, the
+  facets, the category rollup and the range bounds each evaluated the
+  similarity predicate again. `search()` now resolves the matching ids once and
+  the statements read `d.id = ANY(...)`; each still applies all of its own
+  filters. The ids live for that one call.
+- **When it does not apply**, every statement evaluates the predicate as in
+  0.18.7: more than 20,000 similarity matches (the one attempt to resolve them
+  is then extra work); two or more facet or range filters; a single such filter
+  that no facet or range statement drops, for example with `facets=off`; and a
+  backend verb called directly, outside `search()`. With one facet or range
+  filter the category rollup taken before the facet plan also evaluates its
+  own, so there are two evaluations.
+- A document indexed or edited while a search runs is matched by similarity as
+  of the resolving statement. Visibility and every filter are still read by
+  each statement.
+- What is not faster: one evaluation. Where many rows truly match, a widened
+  search over a large table is still slow. Where few match, the trigram index
+  keeps it short.
+
+### Corrections to the 0.18.7 notes
+
+- "Without another selective filter every one of its statements read the whole
+  table": a statement capped by `LIMIT` can stop before reading all of it.
+- "This release evaluates the similarity predicate fewer times per search": it
+  did so only when facets were counted.
+- "A widened search on a large table is still slow": where many rows match.
+  With rare matches the trigram index helps.
+
 ## [0.18.7] — 2026-12-29
 
 Patch. No new migration, no API or settings change, same results.
