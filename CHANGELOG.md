@@ -11,23 +11,57 @@ Patch. No new migration, no API or settings change, same results.
 ### Fixed
 
 - **A widened search matches by similarity once.** The page, the counts, the
-  facets, the category rollup and the range bounds each evaluated the
-  similarity predicate again. `search()` now resolves the matching ids once and
-  the statements read `d.id = ANY(...)`; each still applies all of its own
-  filters. The ids live for that one call.
-- **When it does not apply**, every statement evaluates the predicate as in
-  0.18.7: more than 20,000 similarity matches (the one attempt to resolve them
-  is then extra work); two or more facet or range filters; a single such filter
-  that no facet or range statement drops, for example with `facets=off`; and a
-  backend verb called directly, outside `search()`. With one facet or range
-  filter the category rollup taken before the facet plan also evaluates its
-  own, so there are two evaluations.
+  facets, the category rollup and the range bounds (and, with geo bands, both
+  band reads and both band counts) each evaluated the similarity predicate
+  again. `search()` now resolves the matching ids once and the statements read
+  `d.id = ANY(...)`; each still applies all of its own filters. The ids live
+  for that one call. The `pg_trgm` threshold is set only around the resolving
+  statement.
+- **When it applies only partly or not at all**, statements evaluate the
+  predicate as in 0.18.7:
+  - more than 20,000 similarity matches (the attempt to resolve them is then
+    one extra evaluation);
+  - two or more facet or range filters;
+  - one facet or range filter that no later statement drops, for example a
+    facet filter with `facets=off`;
+  - one filter with no `facets=` in the request: the category rollup taken
+    before the facet plan evaluates its own, so there are two evaluations;
+  - a backend verb called directly, outside `search()`.
 - A document indexed or edited while a search runs is matched by similarity as
   of the resolving statement. Visibility and every filter are still read by
   each statement.
-- What is not faster: one evaluation. Where many rows truly match, a widened
-  search over a large table is still slow. Where few match, the trigram index
-  keeps it short.
+
+### Measured
+
+PostgreSQL 16, 200 documents, a synonym dictionary,
+`TYPO_FALLBACK_THRESHOLD=10`, `MAX_FACET_FIELDS=24`, `GEO_BANDS` on. Statements
+of one `search()` call, `BEGIN`/`COMMIT` and threshold settings included, for a
+word that takes the similarity arm; 0.18.7 → 0.18.8 (statements evaluating the
+predicate in brackets):
+
+| request | statements |
+|---|---|
+| `facets=` with 2 slugs, and with 23 slugs | 27 → 16 (6 → 1) |
+| same word, geo bands, three vocabulary-backed groups counted | 37 → 26 (9 → 1) |
+| one facet filter, three vocabulary-backed groups counted | 33 → 26 (6 → 2) |
+| two facet filters, three vocabulary-backed groups counted | 33 → 33 (6 → 6) |
+
+In the same setup, a word that stays on the exact arm sends 10 statements with 2
+or with 23 requested slugs, the same in both versions.
+
+**What the statement count depends on.** Among other things: whether the word
+takes the similarity arm, `facets=off`, geo bands, and the number of
+vocabulary-backed facet groups that have counted values. In the setup above each
+such group added 2 statements, both made by `stapel-vocabularies`' database
+resolver while captions and term extras are read. These are unchanged from
+0.18.7.
+
+One evaluation, loaded machine, random text of about 1 KB per row. 1,000 rows,
+41 matching: PostgreSQL chose the GIN indexes by itself, 24 ms, against 233 ms
+for a sequential scan of the same words. In a sequential scan the `%>` form was
+no faster than the function comparison alone. 20,000 rows, 7,397 matching:
+3.6 s through the same indexes. Which plan a deployment gets depends on its
+texts and statistics.
 
 ### Corrections to the 0.18.7 notes
 
@@ -35,8 +69,10 @@ Patch. No new migration, no API or settings change, same results.
   table": a statement capped by `LIMIT` can stop before reading all of it.
 - "This release evaluates the similarity predicate fewer times per search": it
   did so only when facets were counted.
-- "A widened search on a large table is still slow": where many rows match.
-  With rare matches the trigram index helps.
+- "One evaluation is not faster on a table where many rows truly match, so a
+  widened search on a large table is still slow": where many rows match. Where
+  few do, one evaluation can be much faster, because the plan can then use the
+  trigram index.
 
 ## [0.18.7] — 2026-12-29
 

@@ -431,8 +431,9 @@ with **its own filter removed**. Otherwise the chosen value shows N and every
 neighbour shows 0, and the panel becomes a dead end. The honest consequence
 is that N active facet filters cost N+1 candidate sets; `MAX_FACET_FIELDS = 12`
 bounds N, and the counted slugs that carry no filter share one set. All sets
-are counted in one statement, so the number of facets does not change the
-number of statements.
+are counted in one statement (two more above `FACET_CANDIDATE_CAP`). Captions
+are separate: each vocabulary-backed group with counted values adds its
+resolver's own reads.
 
 **The typo arm can use an index.** It reads `text_plain %> term` (the
 `search_doc_trgm_idx` GIN index) with `word_similarity() >= TRIGRAM_SIMILARITY`
