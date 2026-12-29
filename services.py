@@ -974,9 +974,9 @@ def _honest_count(result, *, offset: int, shown: int) -> tuple[int | None, bool]
     объявлений» over four cards, which is not an approximation, it is a
     contradiction.
 
-    So the floor is what this page proves: the rows before it (the cursor's
-    offset), the rows on it, and one more when ``has_next`` says another
-    exists. A backend number below that floor is replaced by the floor and
+    So the floor is what this page proves: the rows on it, one more when
+    ``has_next`` says another exists, and — unless the backend's total is
+    exact — the rows before it (the cursor's offset). A backend number below that floor is replaced by the floor and
     marked a lower bound; ``None`` from a backend that genuinely cannot
     count stays ``None`` only while nothing has been seen — past that, "at
     least what you can see" is knowledge, and zero was never the honest way
@@ -984,6 +984,11 @@ def _honest_count(result, *, offset: int, shown: int) -> tuple[int | None, bool]
     """
     seen = offset + shown + (1 if result.has_next else 0)
     total = result.total
+    if total is not None and result.exact_total and not result.total_is_lower_bound:
+        # The offset is the anchor's claim, not something this page proves:
+        # past the end, or behind an anchor issued over a wider set, it
+        # exceeds an exact total.
+        seen -= offset
     if total is None:
         return (seen, True) if seen else (None, False)
     total = int(total)
@@ -1452,9 +1457,9 @@ def _unextract_if_empty(q, unextracted, extraction, result, backend, plan):
     bootstrap CI [+0.011, +0.125], P(gain) = 1.00 — larger than anything
     embedding listing titles bought, and free.
 
-    Only on the FIRST page: a cursor mid-walk names an anchor inside a
-    population, and quietly changing the population underneath it would
-    repeat or skip rows rather than rescue the reader.
+    Decided by the candidate set, so every page of one query answers it the
+    same way: a later page whose filtered set is empty is a later page of
+    the widened answer, not an empty list of its own.
 
     The chips come back stamped ``applied=False`` and the answer carries
     ``understanding_withdrawn``, because a chip that is not filtering must
@@ -1462,7 +1467,7 @@ def _unextract_if_empty(q, unextracted, extraction, result, backend, plan):
     """
     if extraction is None or unextracted is None or result.hits:
         return q, extraction, result
-    if q.cursor is not None:
+    if q.cursor is not None and result.total != 0:
         return q, extraction, result
     if not any(f.applied for f in extraction.filters):
         return q, extraction, result
@@ -1473,7 +1478,7 @@ def _unextract_if_empty(q, unextracted, extraction, result, backend, plan):
     except Exception:  # noqa: BLE001 - the empty answer we already have is valid
         logger.exception("retry without extraction failed; keeping the empty answer")
         return q, extraction, result
-    if not widened.hits:
+    if not (widened.hits or widened.total):
         # The catalogue really has nothing. Leave the chips applied — they
         # are a true description of what was searched for.
         return q, extraction, result
@@ -2060,7 +2065,12 @@ def _answer(backend, scope, params, *, accept_language: str, audience: str) -> d
         if result.has_next:
             last = result.hits[-1]
             next_anchor = encode_cursor(
-                Cursor(sort_value=last.sort_value, doc_key=last.key, offset=offset + len(items))
+                Cursor(
+                    sort_value=last.sort_value,
+                    doc_key=last.key,
+                    offset=offset + len(items),
+                    as_of=q.as_of,
+                )
             )
         if offset > 0:
             first = result.hits[0]
@@ -2069,6 +2079,7 @@ def _answer(backend, scope, params, *, accept_language: str, audience: str) -> d
                     sort_value=first.sort_value,
                     doc_key=first.key,
                     offset=max(0, offset - q.limit),
+                    as_of=q.as_of,
                 )
             )
 

@@ -419,7 +419,8 @@ class MeilisearchBackend:
             position = len(rows)
             text_score = 1.0 / (1.0 + position)
             score = shared.combined_score(
-                row=row, sort=q.sort, text_score=text_score, distance_km=distance
+                row=row, sort=q.sort, text_score=text_score, distance_km=distance,
+                as_of=q.as_of,
             )
             value = shared.sort_value_of(row, q.sort, score, published)
             rows.append(

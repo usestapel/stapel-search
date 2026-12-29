@@ -701,7 +701,9 @@ def geohash_prefix(geo: GeoFilter | None, *, slack_km: float = 0.0) -> str:
 # --------------------------------------------------------------------------
 
 
-def combined_score(*, row, sort: str, text_score: float, distance_km) -> float:
+def combined_score(
+    *, row, sort: str, text_score: float, distance_km, as_of: float | None = None
+) -> float:
     """``sum(weight_i * f_i)`` over the scorers active for *sort*.
 
     The module invariant "an explicit sort gets no promotion boost" is not
@@ -716,11 +718,11 @@ def combined_score(*, row, sort: str, text_score: float, distance_km) -> float:
     for scorer in get_scorers().values():
         if sort not in scorer.applies_to_sorts:
             continue
-        total += scorer.weight * _scorer_value(scorer, row, text_score, distance_km)
+        total += scorer.weight * _scorer_value(scorer, row, text_score, distance_km, as_of)
     return total
 
 
-def _scorer_value(scorer, row, text_score: float, distance_km) -> float:
+def _scorer_value(scorer, row, text_score: float, distance_km, as_of) -> float:
     slug = scorer.slug
     if slug == "relevance":
         return float(text_score or 0.0)
@@ -736,7 +738,8 @@ def _scorer_value(scorer, row, text_score: float, distance_km) -> float:
         if not published:
             return 0.0
         half_life = float(scorer.params.get("half_life_days") or 14)
-        age_days = max(0.0, (_now() - published).total_seconds() / 86400.0)
+        now = _now() if as_of is None else datetime.fromtimestamp(as_of, timezone.utc)
+        age_days = max(0.0, (now - published).total_seconds() / 86400.0)
         return 0.5 ** (age_days / half_life) if half_life > 0 else 0.0
     if slug == "geo_decay":
         if distance_km in (None, OUT_OF_RANGE):
@@ -766,13 +769,13 @@ _DESCENDING = frozenset({"relevance", "newest", "price_desc"})
 def sort_value_of(row, sort: str, score: float, distance_km):
     """The value the cursor carries for this sort — JSON-serializable."""
     if sort == "relevance":
-        return round(float(score), 6)
+        return float(score)
     if sort == "newest":
         return row.published_at.isoformat() if row.published_at else None
     if sort in ("price_asc", "price_desc"):
         return None if row.price_base is None else str(row.price_base)
     if sort == "distance":
-        return None if distance_km in (None, OUT_OF_RANGE) else round(float(distance_km), 6)
+        return None if distance_km in (None, OUT_OF_RANGE) else float(distance_km)
     return None
 
 
@@ -866,6 +869,12 @@ def paginate(rows: list[tuple], q: SearchQuery) -> tuple[list[tuple], bool, bool
     start = 0
     if q.cursor is not None:
         anchor = order_key(q.sort, q.cursor.sort_value, q.cursor.doc_key)
+        if q.cursor.is_rounded(q.sort):
+            # A rounded anchor resumes after the row it names, as that row
+            # sorts now; see PostgresSearchBackend._resumed.
+            anchor = next(
+                (item[0] for item in rows if item[0][-1] == q.cursor.doc_key), anchor
+            )
         if q.direction == "prev":
             before = [i for i, item in enumerate(rows) if item[0] < anchor]
             end = before[-1] + 1 if before else 0

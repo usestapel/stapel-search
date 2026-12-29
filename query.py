@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import time
 from typing import Any, Mapping
 
 from .dto import Cursor, GeoFilter, RangeFilter, SearchQuery
@@ -50,7 +51,12 @@ RANGE_PREFIX = "r."
 
 def encode_cursor(cursor: Cursor) -> str:
     payload = json.dumps(
-        {"v": cursor.sort_value, "k": cursor.doc_key, "o": cursor.offset},
+        {
+            "v": cursor.sort_value,
+            "k": cursor.doc_key,
+            "o": cursor.offset,
+            **({} if cursor.as_of is None else {"t": cursor.as_of}),
+        },
         separators=(",", ":"),
         sort_keys=True,
     )
@@ -63,8 +69,17 @@ def decode_cursor(raw: str) -> Cursor:
     padded = raw + "=" * (-len(raw) % 4)
     try:
         payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        as_of = payload.get("t")
+        if as_of is not None:
+            # Never ahead of the clock: an age is measured back from it.
+            as_of = float(as_of)
+            if not 0.0 <= as_of <= time.time():
+                as_of = time.time()
         return Cursor(
-            sort_value=payload["v"], doc_key=str(payload["k"]), offset=int(payload.get("o") or 0)
+            sort_value=payload["v"],
+            doc_key=str(payload["k"]),
+            offset=int(payload.get("o") or 0),
+            as_of=as_of,
         )
     except (KeyError, ValueError, TypeError, binascii.Error, UnicodeDecodeError):
         raise SearchValidationError(ERR_400_BAD_CURSOR) from None
@@ -418,6 +433,7 @@ def parse_query(
         limit=limit,
         cursor=cursor,
         direction=direction,
+        as_of=cursor.as_of if cursor and cursor.as_of is not None else time.time(),
         scorers=scorer_slugs_for(sort),
         audience=audience,
     )

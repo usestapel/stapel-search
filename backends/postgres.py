@@ -716,9 +716,13 @@ class PostgresSearchBackend:
                 )
             elif scorer.slug == "freshness_decay":
                 half_life = float(scorer.params.get("half_life_days") or 14)
+                clock = "now()"
+                if q.as_of is not None:
+                    clock = "to_timestamp(%s)"
+                    params.append(q.as_of)
                 parts.append(
                     f"({weight} * COALESCE(power(0.5, GREATEST(0, EXTRACT(EPOCH FROM "
-                    f"(now() - d.published_at)) / 86400.0) / {half_life}), 0.0))"
+                    f"({clock} - d.published_at)) / 86400.0) / {half_life}), 0.0))"
                 )
             elif scorer.slug == "geo_decay":
                 max_radius = float(scorer.params.get("max_radius_km") or 50)
@@ -995,7 +999,9 @@ class PostgresSearchBackend:
         distance_sql, distance_params = self._distance_expression(q)
         match_sql, match_params = self._match_count_expression(q)
         band_sql, band_params = self._band_clause(q, band) if band else ("", [])
-        order_sql, keyset_sql, keyset_params = self._order_by(q, anchored=anchored)
+        order_sql, keyset_sql, keyset_params = self._order_by(
+            self._resumed(q) if anchored else q, anchored=anchored
+        )
 
         # Parameter order follows the textual order of the statement, and the
         # inner SELECT comes first. Each parameterized expression is written
@@ -1012,7 +1018,7 @@ class PostgresSearchBackend:
                    t.match_count
               FROM (
                 SELECT d.doc_key,
-                       ({score_sql}) AS score,
+                       ({score_sql})::double precision AS score,
                        ({distance_sql}) AS distance_km,
                        d.published_at, d.price_base,
                        ({match_sql}) AS match_count
@@ -1027,18 +1033,48 @@ class PostgresSearchBackend:
             cursor.execute(sql, params)
             return cursor.fetchall()
 
+    def _resumed(self, q: SearchQuery) -> SearchQuery:
+        """*q* with a rounded anchor replaced by its row's current key.
+
+        Anchors issued before 0.18.9 carry a score or distance rounded to six
+        places and no clock, and a keyset compared against that returns the
+        anchor row again. The row is read by the expression the page orders
+        by; if it left the index's visible set, the recorded value stands.
+        """
+        cursor = q.cursor
+        if cursor is None or not cursor.is_rounded(q.sort):
+            return q
+        alias = self._SORT_ALIAS[q.sort]
+        expression, params = (
+            self._score_expression(q) if alias == "score" else self._distance_expression(q)
+        )
+        with connection.cursor() as db:
+            db.execute(
+                f"SELECT ({expression})::double precision FROM {_TABLE} d "
+                "WHERE d.doc_type = %s AND d.doc_key = %s AND d.visible",
+                list(params) + [q.doc_type, cursor.doc_key],
+            )
+            row = db.fetchone()
+        if row is None or row[0] is None:
+            return q
+        rank, matches, _ = shared.split_sort_value(cursor.sort_value)
+        value: object = float(row[0])
+        if rank is not None:
+            value = [shared._COMPOSITE, rank, matches, value]
+        return replace(q, cursor=replace(cursor, sort_value=value))
+
     def _hits(self, q: SearchQuery, rows, *, band: str) -> list[Hit]:
         composite = any(shared.leading_keys(q))
         hits = []
         for doc_key, score, distance, published_at, price_base, matches in rows:
             if q.sort == "relevance":
-                sort_value = round(float(score or 0.0), 6)
+                sort_value = float(score or 0.0)
             elif q.sort == "newest":
                 sort_value = published_at.isoformat() if published_at else None
             elif q.sort in ("price_asc", "price_desc"):
                 sort_value = None if price_base is None else str(price_base)
             elif q.sort == "distance":
-                sort_value = None if distance is None else round(float(distance), 6)
+                sort_value = None if distance is None else float(distance)
             else:  # pragma: no cover
                 sort_value = None
             matches = int(matches or 0)
@@ -1063,15 +1099,13 @@ class PostgresSearchBackend:
 
     def query(self, q: SearchQuery) -> QueryResult:
         self._require_postgres()
-        from ..conf import search_settings
-
         hits, has_next = self._run(q, trigram=False)
         degraded: list[str] = []
         trigram = False
         if (
             q.text is not None
             and not q.text.is_empty
-            and len(hits) < int(search_settings.TYPO_FALLBACK_THRESHOLD)
+            and self._strict_is_short(q, page=(hits, has_next))
         ):
             if self.has_trigram():
                 trigram = True
@@ -1349,18 +1383,33 @@ class PostgresSearchBackend:
         changes; the probe is a capped count (``LIMIT threshold + 1``), not
         a second scan.
 
-        It MIRRORS :meth:`query`'s decision rather than sharing it, because
-        the two are separate verbs in the backend protocol and
-        ``facets(q, plan)`` never sees the :class:`QueryResult`. Where the
-        two can disagree is a page deep in a cursor whose strict arm holds
-        more than the threshold while the PAGE holds fewer: there the counts
-        stay strict, which is what they have always been.
+        :meth:`query` and this verb ask :meth:`_strict_is_short` the same
+        question, because they are separate verbs in the backend protocol
+        and ``facets(q, plan)`` never sees the :class:`QueryResult`.
+        """
+        if q.text is None or q.text.is_empty or not self.has_trigram():
+            return False
+        return self._strict_is_short(q)
+
+    def _strict_is_short(
+        self, q: SearchQuery, *, page: tuple[list[Hit], bool] | None = None
+    ) -> bool:
+        """Whether the stemmed arm matches fewer than ``TYPO_FALLBACK_THRESHOLD``.
+
+        A property of the candidate set, so neither ``limit`` nor the cursor
+        may change it: a page holds at most ``limit`` rows and only those
+        behind its anchor. *page* is the stemmed arm's own page, read only
+        where it already settles the question without another statement.
         """
         from ..conf import search_settings
 
-        if q.text is None or q.text.is_empty or not self.has_trigram():
-            return False
         threshold = int(search_settings.TYPO_FALLBACK_THRESHOLD)
+        if page is not None:
+            hits, has_next = page
+            if len(hits) >= threshold:
+                return False
+            if q.cursor is None and not has_next:
+                return True
         where_sql, where_params = self._where(q, trigram=False)
         return self._count_candidates(where_sql, where_params, threshold) < threshold
 

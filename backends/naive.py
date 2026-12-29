@@ -214,7 +214,8 @@ class NaiveSearchBackend:
         """Registry-driven score. ``promotion_boost`` is structurally
         confined to ``sort=relevance`` by its ``applies_to_sorts``."""
         return shared.combined_score(
-            row=row, sort=q.sort, text_score=text_score, distance_km=distance_km
+            row=row, sort=q.sort, text_score=text_score, distance_km=distance_km,
+            as_of=q.as_of,
         )
 
     @staticmethod

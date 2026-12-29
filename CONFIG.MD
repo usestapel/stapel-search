@@ -78,7 +78,7 @@ nothing and says so (`search.W001`), rather than guessing what a host wanted.
 | `FTS_FALLBACK_CONFIG` | `"simple"` | Used for a language not in the map. |
 | `TRANSLITERATE` | `{"ru": True}` | Whether Cyrillic and Latin spellings of a word find each other without a curated entry per brand. A curated synonym group always wins over the algorithm, because algorithmic transliteration is noisy. |
 | `DICTIONARIES` | `{}` | `{language: [dotted path | filesystem path, ...]}` merged over the shipped `dictionaries/<lang>.json`. |
-| `TYPO_FALLBACK_THRESHOLD` | `3` | Below this many hits from the exact arm, the trigram arm runs too. It keeps the AND semantics of the exact arm — a query that finds too little is widened in spelling, never in meaning. |
+| `TYPO_FALLBACK_THRESHOLD` | `3` | Below this many matches of the exact arm in the whole candidate set, the trigram arm runs too, whatever the page size. It keeps the AND semantics of the exact arm — a query that finds too little is widened in spelling, never in meaning. |
 | `TRIGRAM_SIMILARITY` | `0.3` | `word_similarity` floor for the trigram arm. The lower it is, the more rows the trigram index has to hand over for the exact test. |
 
 There is **no `UNACCENT` key**. Diacritic folding happens in Python

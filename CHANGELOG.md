@@ -4,6 +4,69 @@ All notable changes to stapel-search are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.18.9] — 2026-12-29
+
+Patch. No new migration, no settings change, the same response keys.
+
+### Fixed
+
+- **`count` no longer depends on `limit`** (since 0.2.0). On the Postgres
+  backend, whether a query is widened to the similarity arm was decided by the
+  number of rows on the PAGE being under `TYPO_FALLBACK_THRESHOLD`. A query
+  with at least that many stemmed matches was widened whenever `limit` was
+  smaller than the threshold, and on any later page holding fewer rows than
+  it: `count` answered the wider set with `exact_total: true`. The decision is
+  now taken over the whole candidate set.
+- **Paging ends, and collects each row once** (since 0.1.0). Three causes: a
+  walk could switch arms between pages; the anchor carried a score or distance
+  rounded to six places, so among equal scores a page repeated for ever or
+  rows were skipped; and `freshness_decay` read a different clock on each
+  request.
+- A later page of a search whose extracted filters matched nothing is now a
+  page of the same plain-text answer as the first one.
+- An anchor past the end no longer raises `count` to its offset when the
+  backend's total is exact.
+
+### Upgrade
+
+No action. A host notices:
+
+- with `limit` below the threshold (default 3), and on short later pages, a
+  query with enough stemmed matches now returns only those: a smaller `count`,
+  and weak matches no longer appear on any page;
+- `next_anchor` is a different opaque string: it carries the first page's
+  clock, and scores through a walk are measured at it;
+- an anchor issued by 0.18.8 still works. It resumes after the row it names, as
+  that row sorts at the time of the request (at its recorded value if the row
+  has left the index), for one statement more. One issued inside a widened walk
+  of a query that is no longer widened continues with the stemmed matches that
+  sort after it.
+
+### Measured
+
+PostgreSQL 16.15, 20,000 documents of about 200 characters, default settings,
+`search()` in one process, median of 7 runs; statements and SQL time,
+0.18.8 → 0.18.9:
+
+| request | statements | SQL time, ms |
+|---|---|---|
+| 7 stemmed matches, `limit=1` | 11 → 8 | 13.2 → 4.2 |
+| 7 stemmed matches, `limit=24` | 7 → 7 | 4.0 → 3.6 |
+| 1999 stemmed matches, `limit=1` | 11 → 8 | 157 → 26 |
+| 1999 stemmed matches, `limit=2`, page 2 | 11 → 8 | 198 → 54 |
+| a misspelled word, `limit=24` | 11 → 11 | 13.9 → 15.4 |
+| a misspelled word, `limit=2`, page 2 | 10 → 12 | 13.8 → 15.4 |
+| no words, `limit=24` | 5 → 5 | 24.8 → 25.4 |
+
+The misspelled word's second page was empty on 0.18.8 (rows skipped by the
+rounded anchor); it now sends the statement that reads its rows, and one that
+counts the stemmed matches.
+
+### Not fixed
+
+The Postgres backend ignores `direction=prev` and answers the following rows
+(since 0.1.0). `MAX_RESULT_WINDOW` still refuses a page past the window.
+
 ## [0.18.8] — 2026-12-29
 
 Patch. No new migration, no API or settings change.

@@ -272,8 +272,9 @@ page in front of the reader shows.**
 
 `count: 0` beside a non-empty `items[]` is unreachable by construction:
 `services._honest_count` floors every backend's number with what the page
-proves — the cursor's offset, the rows on this page, and one more when
-`has_next` says another exists. A backend number under that floor is
+proves — the rows on this page, one more when `has_next` says another
+exists, and, where the backend's total is not exact, the cursor's offset. The
+offset is the anchor's own claim, so it does not override an exact total. A backend number under that floor is
 replaced by the floor and marked a lower bound. **Unknown is spelled
 `null`, never `0`**: zero is a claim, and the visible cards disprove it.
 
@@ -292,6 +293,23 @@ answered `count: 0` with a full page of items, and the storefront printed
 the hits came from. `exact_total` in `degraded[]` is a count nuance, not a
 failed search, and a frontend should not raise a degradation banner for it
 alone.
+
+**`count` belongs to the query, not to the page.** With `exact_total: true`
+it is the number of distinct rows a walk to the end collects, at every
+`limit` and anchor. Whether the Postgres backend widens a query to the
+similarity arm is decided over the whole candidate set
+(`_strict_is_short`), never over one page. A lower bound (`count_is_lower_bound:
+true`, above `FACET_CANDIDATE_CAP`) is only "at least this many": a deep page
+may prove more than the first one did.
+
+**The anchor carries the clock.** `freshness_decay` reads the time, so the
+first page's instant travels in the opaque anchor and every page of one walk
+is scored at it. An anchor issued before 0.18.9 has no clock and a rounded
+score or distance; it resumes after the row it names, as that row sorts now,
+or at its recorded value when that row has left the index.
+
+Not covered: `MAX_RESULT_WINDOW` still refuses a page past the window, and the
+Postgres backend ignores `direction=prev`.
 
 ---
 

@@ -263,6 +263,13 @@ class Cursor:
     doc_key: str
     #: How many rows precede this anchor, for the MAX_RESULT_WINDOW refusal.
     offset: int = 0
+    #: The instant scores are measured at, as epoch seconds. Carried from the
+    #: first page so a walk is ordered by one clock. ``None`` on an anchor
+    #: issued before 0.18.9, whose score or distance is also rounded.
+    as_of: float | None = None
+
+    def is_rounded(self, sort: str) -> bool:
+        return self.as_of is None and sort in ("relevance", "distance")
 
 
 @dataclass(frozen=True)
@@ -301,6 +308,9 @@ class SearchQuery:
     limit: int = 24
     cursor: Cursor | None = None
     direction: str = "next"
+    #: The instant ``freshness_decay`` measures ages from; see ``Cursor.as_of``.
+    #: Not part of what was asked, so two parses of one request compare equal.
+    as_of: float | None = field(default=None, compare=False)
     #: Scorer slugs active for this query's sort.
     scorers: tuple[str, ...] = ()
     #: WHO is asking — ``anonymous`` | ``owner`` | ``staff``, the audience axis
