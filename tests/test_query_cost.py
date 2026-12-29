@@ -196,7 +196,7 @@ def _counts_one_statement_per_slug(q, slugs):
     backend = get_backend()
     trigram = backend._widened_arm(q)
     out = {}
-    with backend._similarity_floor(trigram), connection.cursor() as cursor:
+    with backend._operator_session(), connection.cursor() as cursor:
         for slug in slugs:
             where, params = backend._where(
                 q.without_facet(slug), trigram=trigram, skip_facet=slug
@@ -246,6 +246,68 @@ def test_over_the_cap_the_statement_count_still_ignores_the_facets(corpus, setti
 # --------------------------------------------------------------------------
 # matched once per search
 # --------------------------------------------------------------------------
+
+
+#: Every option that adds a statement carrying the text predicate: banded page
+#: reads and band counts, counted facets, the evidence rollup, core and
+#: attribute range bounds.
+BANDED = {"geo_mode": "rank", "lat": "49.61", "lon": "6.13"}
+
+
+@pytest.fixture
+def banded(settings):
+    settings.STAPEL_SEARCH = {**settings.STAPEL_SEARCH, "GEO_BANDS": True}
+    get_backend().has_trigram()
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {"facets": ",".join(SLUGS)},
+        {"facets": ",".join(SLUGS), "f.color": "color0"},
+        {"facets": ",".join(SLUGS), "r.price": "100..130"},
+    ],
+    ids=["rollup", "facets", "one-filter", "range"],
+)
+def test_the_option_set_with_the_most_statements_evaluates_once(
+    corpus, banded, monkeypatch, params
+):
+    assert _evaluations(q="велик", **BANDED, **params) == 1
+    assert _search(q="велик", **BANDED, **params)["items"][0]["band"]
+    _predicate_in_every_statement(monkeypatch)
+    # Two page reads, two band counts, the total, the ranges and the rest.
+    assert _evaluations(q="велик", **BANDED, **params) >= 7
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        BANDED,
+        {"f.color": "color0"},
+        {"f.color": "color0", "f.size": "size0"},
+        {"r.price": "100..130"},
+        {"category": "c1"},
+    ],
+    ids=["none", "bands", "one-filter", "two-filters", "range", "category"],
+)
+@pytest.mark.parametrize("word", ["телефон", "велик"])
+def test_the_counted_facets_do_not_change_the_statement_count(
+    corpus, banded, word, options
+):
+    _search(q=word)
+    # Both lists hold the filtered slugs, so only the number of facets differs.
+    few = _statements(q=word, facets=",".join(SLUGS[:3]), **options)
+    many = _statements(q=word, facets=",".join(SLUGS), **options)
+
+    assert len(many) == len(few), "\n".join(many)
+
+
+def test_matching_once_sets_the_operator_floor_once(corpus):
+    statements = _statements(q="велик", facets=",".join(SLUGS))
+
+    assert sum("set_config" in sql for sql in statements) == 2
 
 
 def _evaluations(**params) -> int:
@@ -483,7 +545,7 @@ def test_the_facet_statement_reads_the_typo_arm_from_the_index(db):
         query["sql"] for query in captured.captured_queries if "unnest" in query["sql"]
     )
     assert "word_similarity" in statement
-    with backend._similarity_floor(True), connection.cursor() as cursor:
+    with backend._operator_session(), connection.cursor() as cursor:
         cursor.execute("EXPLAIN " + statement)
         plan = "\n".join(row[0] for row in cursor.fetchall())
 

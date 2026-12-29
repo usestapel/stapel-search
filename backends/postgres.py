@@ -237,16 +237,29 @@ class PostgresSearchBackend:
         return present
 
     @contextmanager
-    def _similarity_floor(self, trigram: bool):
-        """Run statements built with ``_where(trigram=True)`` inside this.
+    def _similarity_floor(self, q: SearchQuery, *, trigram: bool):
+        """Run statements built with ``_where(q, trigram=True)`` inside this.
+
+        Sets nothing when the statements carry no ``%>``: with the matches
+        already resolved, they read ids.
 
         ``%>`` compares against a session setting (0.6 by default), so without
         this the trigram arm silently loses rows. The setting is local to the
         transaction and put back on the way out: the host's own ``%>`` queries
         on the same connection keep theirs.
         """
+        # Building the predicate is what resolves the matches, once.
+        if not trigram or "%%>" not in self._text_predicate(q, trigram=True)[0]:
+            yield
+            return
+        with self._operator_session():
+            yield
+
+    @contextmanager
+    def _operator_session(self):
+        """``pg_trgm``'s ``%>`` floor, for the statements inside."""
         floor = _operator_floor()
-        if not trigram or floor is None or not self.has_trigram():
+        if floor is None or not self.has_trigram():
             yield
             return
         with transaction.atomic(using=connection.alias):
@@ -483,7 +496,7 @@ class PostgresSearchBackend:
         params += list(fuzzy_params) + [_FUZZY_IDS_CAP + 1]
         key = (connection.alias, sql, repr(params))
         if key not in scope.ids:
-            with self._similarity_floor(True), connection.cursor() as cursor:
+            with self._operator_session(), connection.cursor() as cursor:
                 cursor.execute(sql, params)
                 ids = [row[0] for row in cursor.fetchall()]
             scope.ids[key] = ids if len(ids) <= _FUZZY_IDS_CAP else None
@@ -1070,7 +1083,7 @@ class PostgresSearchBackend:
         # twice on every query with text. One owner, and the one that can
         # see whether this particular query had a multi-word member to lose.
 
-        with self._similarity_floor(trigram):
+        with self._similarity_floor(q, trigram=trigram):
             if trigram:
                 hits, has_next = self._run(q, trigram=True)
             # Counted over the SAME arm the hits came from. Counting the exact
@@ -1183,7 +1196,7 @@ class PostgresSearchBackend:
         for slug in counts:
             groups.setdefault(slug if slug in q.facets else None, []).append(slug)
 
-        with self._similarity_floor(trigram):
+        with self._similarity_floor(q, trigram=trigram):
             sets = []
             for drilled, slugs in groups.items():
                 where_sql, where_params = self._where(
@@ -1237,7 +1250,7 @@ class PostgresSearchBackend:
         self._require_postgres()
         unbounded = replace(q, ranges=())
         trigram = self._widened_arm(q)
-        with self._similarity_floor(trigram):
+        with self._similarity_floor(unbounded, trigram=trigram):
             return self._range_bounds(unbounded, plan, trigram=trigram)
 
     def _range_bounds(
@@ -1562,7 +1575,7 @@ class PostgresSearchBackend:
              ORDER BY n DESC, d.category_path_arr ASC
              LIMIT %s
         """
-        with self._similarity_floor(trigram), connection.cursor() as cursor:
+        with self._similarity_floor(q, trigram=trigram), connection.cursor() as cursor:
             cursor.execute(sql, list(where_params) + [limit])
             rows = cursor.fetchall()
         return [
