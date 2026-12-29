@@ -4,7 +4,7 @@ All notable changes to stapel-search are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [0.18.9] — 2026-12-29
+## [0.18.9] — 2026-12-30
 
 Patch. No new migration, no settings change, the same response keys.
 
@@ -26,9 +26,11 @@ Patch. No new migration, no settings change, the same response keys.
   page of the same plain-text answer as the first one.
 - An anchor past the end no longer raises `count` to its offset when the
   backend's total is exact.
-- Anything wrong with an anchor is a 400. Some shapes answered 500 or 503
-  before: a number out of range, very deep JSON, a value the sort cannot
-  compare with.
+- A malformed anchor is a 400 where it answered 500 or 503 before: a number
+  out of range, very deep JSON, a value of the wrong type for the sort. Values
+  of the right type that the database cannot hold (a date at the edge of the
+  calendar with an offset, a decimal of thousands of places) still answer 503;
+  no page hands out such an anchor.
 
 ### Upgrade
 
@@ -42,13 +44,16 @@ No action. A host notices:
   honoured up to 300 s ahead of the host serving the page, so hosts may differ
   by that much;
 - `SearchQuery` and `Cursor` have an optional `as_of` as their last field;
+- a backend of your own whose hits have a `sort_value` that is a list, a dict
+  or, for relevance, not a number: page two now answers 400, so give a number
+  or a string that suits the sort;
 - an anchor issued by 0.18.8 still works. It resumes after the row it names, as
   that row sorts at the time of the request (at its recorded value if the row
   has left the index). One issued inside a widened walk of a query that is no
   longer widened continues with the stemmed matches that sort after it. On 20
   equal documents, `limit=3`, a page from an anchor without a clock sends more
   statements than one from a 0.18.9 anchor: 8 against 7 for a stemmed query,
-  16 against 14 for a widened one;
+  16 against 14 for a widened one.
 
 ### Measured
 
