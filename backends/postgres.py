@@ -34,6 +34,7 @@ from __future__ import annotations
 import logging
 import re as _re
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from decimal import Decimal
 
@@ -78,6 +79,27 @@ _TRIGRAM_PRESENT: set[tuple[str, str]] = set()
 def reset_trigram_cache() -> None:
     """Forget where ``pg_trgm`` was seen (after dropping it; tests)."""
     _TRIGRAM_PRESENT.clear()
+
+
+#: The most similarity matches one search carries from statement to statement.
+#: Above it every statement evaluates the predicate itself. The ids travel in
+#: the SQL text, so the bound is on statement size.
+_FUZZY_IDS_CAP = 20_000
+
+
+class _SearchScope:
+    """What one search call remembers. Never outlives the call."""
+
+    def __init__(self) -> None:
+        #: Set by the caller, and only when one evaluation over the whole
+        #: scope (no facet or range filter) reads no more rows than the
+        #: statements it replaces would have.
+        self.reuse = False
+        #: Resolution statement -> matching ids, or ``None`` when over the cap.
+        self.ids: dict[tuple, list[int] | None] = {}
+
+
+_SCOPE: ContextVar[_SearchScope | None] = ContextVar("stapel_search_scope", default=None)
 
 
 def _operator_floor() -> float | None:
@@ -386,6 +408,7 @@ class PostgresSearchBackend:
         if not expression:
             return "", []
         clause = f"d.text_vec @@ ({expression})"
+        exact_params = len(params)
         if trigram and self.has_trigram():
             # The fuzzy arm keeps the AND semantics of the exact one: every
             # term group must still match SOMETHING, it may just match it
@@ -416,8 +439,55 @@ class PostgresSearchBackend:
                 if alternatives:
                     per_group.append("(" + " OR ".join(alternatives) + ")")
             if per_group:
-                clause = "(" + clause + " OR (" + " AND ".join(per_group) + "))"
+                fuzzy = "(" + " AND ".join(per_group) + ")"
+                fuzzy_params = params[exact_params:]
+                ids = self._reused_ids(q, fuzzy, fuzzy_params)
+                if ids is not None:
+                    fuzzy = "d.id = ANY(%s::bigint[])"
+                    params[exact_params:] = [ids]
+                clause = "(" + clause + " OR " + fuzzy + ")"
         return clause, params
+
+    @contextmanager
+    def search_scope(self):
+        """OPTIONAL verb: the statements of one search share their typo matches.
+
+        Yields a handle whose ``reuse`` the caller turns on. Without a scope,
+        or with it off, every statement evaluates the similarity itself.
+        """
+        scope = _SearchScope()
+        token = _SCOPE.set(scope)
+        try:
+            yield scope
+        finally:
+            _SCOPE.reset(token)
+
+    def _reused_ids(
+        self, q: SearchQuery, fuzzy: str, fuzzy_params: list
+    ) -> list[int] | None:
+        """The rows *fuzzy* matches, resolved once per search; ``None`` to
+        leave the predicate in the statement.
+
+        Matched under the filters every statement of a search shares, and each
+        statement still applies all of its own, so the ids can only narrow.
+        """
+        scope = _SCOPE.get()
+        if scope is None or not scope.reuse:
+            return None
+        clauses, params = self._scope_clauses(q)
+        sql = (
+            f"SELECT d.id FROM {_TABLE} d WHERE "
+            + " AND ".join(clauses + [fuzzy])
+            + " LIMIT %s"
+        )
+        params += list(fuzzy_params) + [_FUZZY_IDS_CAP + 1]
+        key = (connection.alias, sql, repr(params))
+        if key not in scope.ids:
+            with self._similarity_floor(True), connection.cursor() as cursor:
+                cursor.execute(sql, params)
+                ids = [row[0] for row in cursor.fetchall()]
+            scope.ids[key] = ids if len(ids) <= _FUZZY_IDS_CAP else None
+        return scope.ids[key]
 
     def _rank_expression(self, q: SearchQuery) -> tuple[str, list]:
         from ..conf import search_settings
@@ -648,14 +718,8 @@ class PostgresSearchBackend:
             return "0.0", []
         return " + ".join(parts), params
 
-    def _where(self, q: SearchQuery, *, trigram: bool, skip_facet: str | None = None):
-        """Every predicate of the query, as SQL plus parameters.
-
-        Named as one function on purpose: this is the single place that
-        decides what "a candidate" means, and the facet counter calls it
-        with ``skip_facet`` to get the drill-down candidate set (the counted
-        slug's own filter removed) rather than re-deriving the rule.
-        """
+    def _scope_clauses(self, q: SearchQuery) -> tuple[list[str], list]:
+        """What no verb of a search drops: everything but facets, ranges, text."""
         clauses = ["d.doc_type = %s", "d.visible"]
         params: list = [q.doc_type]
 
@@ -669,35 +733,6 @@ class PostgresSearchBackend:
             depth = len(q.category_path)
             clauses.append(f"d.category_path_arr[1:{depth}] = %s::text[]")
             params.append([str(p) for p in q.category_path])
-        for slug, values in (q.facets or {}).items():
-            if slug == skip_facet:
-                continue
-            clauses.append("d.facet_terms_arr && %s::text[]")
-            params.append(shared.facet_terms_for(slug, values))
-        core_ranges, attribute_ranges = shared.split_ranges(q.ranges)
-        for field, spec in core_ranges:
-            # A column comparison, not the side-table semi-join: the number
-            # is on the document. NULL fails both comparisons, which is the
-            # wanted meaning — an unpriced listing is not a cheap one.
-            if spec.lower is not None:
-                clauses.append(f"d.{field} >= %s")
-                params.append(spec.lower)
-            if spec.upper is not None:
-                clauses.append(f"d.{field} <= %s")
-                params.append(spec.upper)
-        for spec in attribute_ranges:
-            sub = ["n.document_id = d.id", "n.slug = %s"]
-            params.append(spec.slug)
-            if spec.lower is not None:
-                sub.append("n.value >= %s")
-                params.append(spec.lower)
-            if spec.upper is not None:
-                sub.append("n.value <= %s")
-                params.append(spec.upper)
-            clauses.append(
-                "EXISTS (SELECT 1 FROM search_number n WHERE " + " AND ".join(sub) + ")"
-            )
-
         geo = q.geo
         if geo is not None:
             # A coarse prefilter reads the STORED column while the exact half
@@ -764,6 +799,46 @@ class PostgresSearchBackend:
                 clauses.append(f"({distance_sql}) <= %s")
                 params.extend(distance_params)
                 params.append(float(geo.radius_km))
+
+        return clauses, params
+
+    def _where(self, q: SearchQuery, *, trigram: bool, skip_facet: str | None = None):
+        """Every predicate of the query, as SQL plus parameters.
+
+        Named as one function on purpose: this is the single place that
+        decides what "a candidate" means, and the facet counter calls it
+        with ``skip_facet`` to get the drill-down candidate set (the counted
+        slug's own filter removed) rather than re-deriving the rule.
+        """
+        clauses, params = self._scope_clauses(q)
+        for slug, values in (q.facets or {}).items():
+            if slug == skip_facet:
+                continue
+            clauses.append("d.facet_terms_arr && %s::text[]")
+            params.append(shared.facet_terms_for(slug, values))
+        core_ranges, attribute_ranges = shared.split_ranges(q.ranges)
+        for field, spec in core_ranges:
+            # A column comparison, not the side-table semi-join: the number
+            # is on the document. NULL fails both comparisons, which is the
+            # wanted meaning — an unpriced listing is not a cheap one.
+            if spec.lower is not None:
+                clauses.append(f"d.{field} >= %s")
+                params.append(spec.lower)
+            if spec.upper is not None:
+                clauses.append(f"d.{field} <= %s")
+                params.append(spec.upper)
+        for spec in attribute_ranges:
+            sub = ["n.document_id = d.id", "n.slug = %s"]
+            params.append(spec.slug)
+            if spec.lower is not None:
+                sub.append("n.value >= %s")
+                params.append(spec.lower)
+            if spec.upper is not None:
+                sub.append("n.value <= %s")
+                params.append(spec.upper)
+            clauses.append(
+                "EXISTS (SELECT 1 FROM search_number n WHERE " + " AND ".join(sub) + ")"
+            )
 
         text_sql, text_params = self._text_predicate(q, trigram=trigram)
         if text_sql:

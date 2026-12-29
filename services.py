@@ -17,9 +17,11 @@ from the owner's snapshot Function, and ``drift_check``.
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
+from types import SimpleNamespace
 from typing import Any, Iterable
 
 from django.db import transaction
@@ -1778,6 +1780,35 @@ def _resolve_category(q):
     return q, echo, degraded
 
 
+@contextmanager
+def _search_scope(backend):
+    """The engine's per-search scope, or an inert stand-in for it."""
+    opener = getattr(backend, "search_scope", None)
+    if opener is None:
+        yield SimpleNamespace(reuse=False)
+        return
+    with opener() as scope:
+        yield scope
+
+
+def _reuse_is_no_wider(q, plan, *, counts: bool) -> bool:
+    """Whether matching once over the unfiltered scope costs no more rows
+    than the statements it stands in for.
+
+    True with no facet or range filter. With exactly one, true only when a
+    verb will run that drops it (a counted facet's own drill-down, the range
+    bounds), because that verb reads the unfiltered scope anyway.
+    """
+    active = len(q.facets or {}) + bool(q.ranges)
+    if active == 0:
+        return True
+    if active > 1:
+        return False
+    if q.ranges:
+        return bool(plan.core_ranges or plan.range_candidates)
+    return counts and next(iter(q.facets)) in plan.slugs
+
+
 def search(params, *, accept_language: str = "", audience: str = "anonymous") -> dict:
     """Run one query and shape the answer. The module's whole read path.
 
@@ -1790,6 +1821,16 @@ def search(params, *, accept_language: str = "", audience: str = "anonymous") ->
     not say who it is gets the grid.
     """
     from .backends import get_backend
+
+    backend = get_backend()
+    with _search_scope(backend) as scope:
+        return _answer(
+            backend, scope, params, accept_language=accept_language, audience=audience
+        )
+
+
+def _answer(backend, scope, params, *, accept_language: str, audience: str) -> dict:
+    """:func:`search`, inside the engine's per-search scope."""
     from .conf import search_settings
     from .errors import SearchBackendUnavailable
     from .facets import (
@@ -1827,7 +1868,8 @@ def search(params, *, accept_language: str = "", audience: str = "anonymous") ->
     # empty outside a scope, where only a real slug filters anything.
     scope_keys = url_keys(q.category_path[-1] if q.category_path else None)
     q = resolve_feature_keys(q, scope_keys)
-    backend = get_backend()
+    # Until the plan is known, only an unfiltered query may share its matches.
+    scope.reuse = not (q.facets or q.ranges)
 
     # The plan is built BEFORE the engine sees the query, because it is what
     # says which slugs are not filterable: a hidden slug's filter has to be
@@ -1909,6 +1951,7 @@ def search(params, *, accept_language: str = "", audience: str = "anonymous") ->
 
     try:
         capabilities = backend.capabilities()
+        scope.reuse = _reuse_is_no_wider(q, plan, counts=capabilities.facet_counts)
         result = backend.query(q)
     except Exception as exc:  # noqa: BLE001 - any engine failure is a 503, not a 500
         logger.exception("search backend %s failed", getattr(backend, "name", "?"))
@@ -1930,6 +1973,9 @@ def search(params, *, accept_language: str = "", audience: str = "anonymous") ->
         gated, parent_missing = _stage_dependents(q, plan)
         if gated:
             plan = replace(plan, slugs=tuple(s for s in plan.slugs if s not in gated))
+
+    # Again: the query may have been rewritten, and gating shrinks the plan.
+    scope.reuse = _reuse_is_no_wider(q, plan, counts=capabilities.facet_counts)
 
     facet_result = None
     if plan.slugs and capabilities.facet_counts:

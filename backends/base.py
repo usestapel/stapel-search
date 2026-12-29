@@ -79,6 +79,12 @@ VERBS = (
 #: Postgres implement it; the conformance scenario ``suggest_categories``
 #: skips engines without it and holds the rest to the naive reference.
 
+#: ``search_scope()`` is OPTIONAL too: a context manager the service holds
+#: open around one search, so an engine may reuse work between that search's
+#: verbs. It yields a handle whose ``reuse`` attribute the service sets when
+#: sharing is no more expensive than not. Nothing it remembers may outlive the
+#: block, and every verb must answer the same outside one.
+
 #: A THIRD optional verb, same rule: ``ranges(q, plan) -> {slug: (low, high,
 #: documents)}`` — the bounds of every numeric axis over the candidate set,
 #: with the range filters removed, and how many candidates carry a number on

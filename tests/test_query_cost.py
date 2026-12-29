@@ -110,7 +110,7 @@ def _statements(**params) -> list[str]:
 
 @pytest.mark.parametrize(
     ("word", "widened", "bound"),
-    [("телефон", False, 12), ("велик", True, 20)],
+    [("телефон", False, 12), ("велик", True, 23)],
     ids=["fast-word", "synonym-expanded-word"],
 )
 def test_statement_count_does_not_grow_with_the_facets(corpus, word, widened, bound):
@@ -126,13 +126,12 @@ def test_statement_count_does_not_grow_with_the_facets(corpus, word, widened, bo
 
 
 def test_active_filters_add_candidate_sets_not_statements(corpus):
+    filters = {"f.color": "color0", "f.size": "size0"}
     _search(q="велик")
-    plain = _statements(q="велик", facets=",".join(SLUGS))
-    drilled = _statements(
-        q="велик", facets=",".join(SLUGS), **{"f.color": "color0", "f.size": "size0"}
-    )
+    few = _statements(q="велик", facets=",".join(SLUGS[:3]), **filters)
+    drilled = _statements(q="велик", facets=",".join(SLUGS), **filters)
 
-    assert len(drilled) == len(plain)
+    assert len(drilled) == len(few)
     facet_statement = next(sql for sql in drilled if "unnest" in sql)
     # Without color, without size, and with both for the other eight.
     assert facet_statement.count("AS MATERIALIZED") == 3
@@ -242,6 +241,136 @@ def test_over_the_cap_the_statement_count_still_ignores_the_facets(corpus, setti
     assert len(many) == len(few)
     assert sum("TABLESAMPLE" in sql for sql in many) == 1
     assert _search(q="телефон", facets="brand")["facet_meta"]["approximate"] is True
+
+
+# --------------------------------------------------------------------------
+# matched once per search
+# --------------------------------------------------------------------------
+
+
+def _evaluations(**params) -> int:
+    return sum("word_similarity(" in sql for sql in _statements(**params))
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {"facets": ",".join(SLUGS)},
+        {"facets": "off"},
+        {"facets": ",".join(SLUGS), "f.color": "color0"},
+        {"facets": ",".join(SLUGS), "r.price": "100..130"},
+        {"category": "c1", "facets": ",".join(SLUGS)},
+    ],
+    ids=["plain", "facets", "no-facets", "one-counted-filter", "range", "category"],
+)
+def test_the_similarity_is_evaluated_once_per_search(corpus, params):
+    assert _evaluations(q="велик", **params) == 1
+    # Nothing carried over: the next search matches for itself.
+    assert _evaluations(q="велик", **params) == 1
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"f.color": "color0", "f.size": "size0"},
+        {"facets": "off", "f.color": "color0"},
+        {"facets": "brand", "f.color": "color0"},
+        {"facets": "color", "f.color": "color0", "r.price": "100..130"},
+    ],
+    ids=["two-filters", "uncounted", "not-in-plan", "filter-and-range"],
+)
+def test_narrowing_filters_keep_the_predicate_in_the_statements(corpus, params):
+    """Matching over the unfiltered scope would read rows no statement reads."""
+    statements = _statements(q="велик", **params)
+
+    assert not any("d.id = ANY" in sql for sql in statements)
+
+
+def _walk(**params) -> list[dict]:
+    """Every page forwards, and what each page's ``prev_anchor`` answers."""
+    pages = [_search(**params)]
+    while pages[-1]["next_anchor"]:
+        pages.append(_search(**params, anchor=pages[-1]["next_anchor"]))
+        assert len(pages) < 60
+    pages += [
+        _search(**params, anchor=page["prev_anchor"])
+        for page in list(pages)
+        if page["prev_anchor"]
+    ]
+    for page in pages:
+        # Anchors embed scores that include the time of day.
+        page["next_anchor"] = bool(page["next_anchor"])
+        page["prev_anchor"] = bool(page["prev_anchor"])
+        for item in page["items"]:
+            item["score"] = round(item["score"], 4)
+    return pages
+
+
+def _predicate_in_every_statement(monkeypatch):
+    """0.18.7's shape: nothing is carried between statements."""
+    monkeypatch.setattr(
+        postgres.PostgresSearchBackend, "_reused_ids", lambda *args: None
+    )
+
+
+@pytest.mark.parametrize("cap", [20_000, 3], ids=["reused", "over-the-cap"])
+@pytest.mark.parametrize("sort", ["price_asc", "newest"])
+def test_pages_and_cursors_equal_the_unshared_predicate(corpus, monkeypatch, cap, sort):
+    monkeypatch.setattr(postgres, "_FUZZY_IDS_CAP", cap)
+    queries = [
+        {**query, "facets": ",".join(SLUGS), "limit": "5", "sort": sort}
+        for query in QUERIES
+        if "sort" not in query
+    ]
+    shared = [_walk(**q) for q in queries]
+    _predicate_in_every_statement(monkeypatch)
+    assert shared == [_walk(**q) for q in queries]
+    assert any(len(pages) > 2 for pages in shared)
+
+
+def test_over_the_cap_every_statement_matches_for_itself(corpus, monkeypatch):
+    params = {"q": "велик", "facets": ",".join(SLUGS)}
+    _predicate_in_every_statement(monkeypatch)
+    unshared = _evaluations(**params)
+    monkeypatch.undo()
+    monkeypatch.setattr(postgres, "_FUZZY_IDS_CAP", 1)
+
+    statements = _statements(**params)
+
+    assert not any("d.id = ANY" in sql for sql in statements)
+    # The one attempt that found too many, then what there was before it.
+    assert sum("word_similarity(" in sql for sql in statements) == unshared + 1
+
+
+def test_a_reused_match_never_shows_a_row_the_statement_would_hide(corpus):
+    """A document withdrawn after the matching and before the page is read."""
+    from django.db import connection
+
+    withdrawn = []
+
+    def withdraw_after_matching(execute, sql, params, many, context):
+        result = execute(sql, params, many, context)
+        if sql.startswith("SELECT d.id FROM") and not withdrawn:
+            withdrawn.append(True)
+            with context["connection"].connection.cursor() as raw:
+                raw.execute("UPDATE search_document SET visible = false WHERE doc_key = 'b0'")
+        return result
+
+    with connection.execute_wrapper(withdraw_after_matching):
+        answer = _search(q="велик", facets="brand")
+
+    keys = {item["key"] for item in answer["items"]}
+    assert withdrawn and "b1" in keys and "b0" not in keys
+    assert answer["count"] == len(keys)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_autocommit_answers_the_same(corpus, monkeypatch):
+    params = {"q": "велик", "facets": ",".join(SLUGS)}
+    shared = _walk(**params)
+    _predicate_in_every_statement(monkeypatch)
+    assert shared == _walk(**params)
 
 
 # --------------------------------------------------------------------------
