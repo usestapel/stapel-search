@@ -58,8 +58,11 @@ def get_backend(*, cached: bool = True) -> SearchBackend:
 
 
 def reset_backend_cache() -> None:
-    """Drop memoized backend instances (settings changed, tests)."""
+    """Drop memoized backend instances and probes (settings changed, tests)."""
+    from .postgres import reset_trigram_cache
+
     _instances.clear()
+    reset_trigram_cache()
 
 
 __all__ = ["SearchBackend", "get_backend", "reset_backend_cache"]

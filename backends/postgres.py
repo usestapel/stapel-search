@@ -33,10 +33,11 @@ from __future__ import annotations
 
 import logging
 import re as _re
+from contextlib import contextmanager
 from dataclasses import replace
 from decimal import Decimal
 
-from django.db import connection
+from django.db import connection, transaction
 
 from ..dto import (
     BackendCapabilities,
@@ -59,6 +60,36 @@ logger = logging.getLogger(__name__)
 #: metacharacter — goes through ``phraseto_tsquery`` as a bound PARAMETER
 #: instead, where the text is tokenized rather than parsed as syntax.
 _SIMPLE_TERM = _re.compile(r"^[^\W_]+$", _re.UNICODE)
+
+#: The ``pg_trgm`` setting the ``%>`` operator reads its floor from.
+_SIMILARITY_GUC = "pg_trgm.word_similarity_threshold"
+
+#: How far below ``TRIGRAM_SIMILARITY`` the operator's floor is set. The
+#: operator only nominates rows for the index; the ``word_similarity() >=``
+#: comparison beside it decides. The margin keeps float rounding between the
+#: two from ever removing a row the comparison would have kept.
+_FLOOR_MARGIN = 1e-4
+
+#: ``(alias, database name)`` pairs where ``pg_trgm`` was seen. Presence only:
+#: an absent extension is asked about again, so installing it needs no restart.
+_TRIGRAM_PRESENT: set[tuple[str, str]] = set()
+
+
+def reset_trigram_cache() -> None:
+    """Forget where ``pg_trgm`` was seen (after dropping it; tests)."""
+    _TRIGRAM_PRESENT.clear()
+
+
+def _operator_floor() -> float | None:
+    """The floor to hand ``%>``, or ``None`` when no operator can express it.
+
+    At a threshold of zero every row qualifies, while an index only returns
+    rows sharing a trigram with the term.
+    """
+    from ..conf import search_settings
+
+    floor = min(float(search_settings.TRIGRAM_SIMILARITY), 1.0) - _FLOOR_MARGIN
+    return floor if floor > 0 else None
 
 
 def _tsquery_expression(terms, config: str, params: list) -> str:
@@ -173,9 +204,43 @@ class PostgresSearchBackend:
     def has_trigram() -> bool:
         if connection.vendor != "postgresql":
             return False
+        key = (connection.alias, str(connection.settings_dict.get("NAME")))
+        if key in _TRIGRAM_PRESENT:
+            return True
         with connection.cursor() as cursor:
             cursor.execute("SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm'")
-            return cursor.fetchone() is not None
+            present = cursor.fetchone() is not None
+        if present:
+            _TRIGRAM_PRESENT.add(key)
+        return present
+
+    @contextmanager
+    def _similarity_floor(self, trigram: bool):
+        """Run statements built with ``_where(trigram=True)`` inside this.
+
+        ``%>`` compares against a session setting (0.6 by default), so without
+        this the trigram arm silently loses rows. The setting is local to the
+        transaction and put back on the way out: the host's own ``%>`` queries
+        on the same connection keep theirs.
+        """
+        floor = _operator_floor()
+        if not trigram or floor is None or not self.has_trigram():
+            yield
+            return
+        with transaction.atomic(using=connection.alias):
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT current_setting(%s, true), set_config(%s, %s, true)",
+                    [_SIMILARITY_GUC, _SIMILARITY_GUC, str(floor)],
+                )
+                previous = cursor.fetchone()[0]
+            yield
+            # An error above rolls the setting back with the block.
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT set_config(%s, %s, true)",
+                    [_SIMILARITY_GUC, previous or None],
+                )
 
     # -- capabilities -------------------------------------------------------
 
@@ -329,11 +394,23 @@ class PostgresSearchBackend:
             # a search that widens the meaning of a query when it finds too
             # little is a search that answers a different question.
             threshold = float(search_settings.TRIGRAM_SIMILARITY)
+            # A bare `word_similarity() >=` cannot use an index, and one such
+            # arm in an OR turns the whole predicate into a sequential scan.
+            # `%>` is served by `search_doc_trgm_idx`; the comparison stays
+            # as the exact test.
+            indexed = _operator_floor() is not None
             per_group = []
             for group in q.text.terms:
                 alternatives = []
                 for term in group:
-                    alternatives.append("word_similarity(%s, d.text_plain) >= %s")
+                    if indexed:
+                        alternatives.append(
+                            "(d.text_plain %%> %s"
+                            " AND word_similarity(%s, d.text_plain) >= %s)"
+                        )
+                        params.append(term)
+                    else:
+                        alternatives.append("word_similarity(%s, d.text_plain) >= %s")
                     params.append(term)
                     params.append(threshold)
                 if alternatives:
@@ -909,7 +986,6 @@ class PostgresSearchBackend:
             and len(hits) < int(search_settings.TYPO_FALLBACK_THRESHOLD)
         ):
             if self.has_trigram():
-                hits, has_next = self._run(q, trigram=True)
                 trigram = True
             else:
                 degraded.append("typo_tolerance")
@@ -919,12 +995,16 @@ class PostgresSearchBackend:
         # twice on every query with text. One owner, and the one that can
         # see whether this particular query had a multi-word member to lose.
 
-        # Counted over the SAME arm the hits came from. Counting the exact
-        # arm behind a fuzzy page is how `count: 0` ends up printed over
-        # four visible cards: the typo fallback answers from
-        # `word_similarity`, and the tsquery that found nothing is not the
-        # question this page answered.
-        total, lower_bound = self._candidate_count(q, trigram=trigram)
+        with self._similarity_floor(trigram):
+            if trigram:
+                hits, has_next = self._run(q, trigram=True)
+            # Counted over the SAME arm the hits came from. Counting the exact
+            # arm behind a fuzzy page is how `count: 0` ends up printed over
+            # four visible cards: the typo fallback answers from
+            # `word_similarity`, and the tsquery that found nothing is not the
+            # question this page answered.
+            total, lower_bound = self._candidate_count(q, trigram=trigram)
+            bands = self._band_counts(q, trigram=trigram)
         return QueryResult(
             hits=tuple(hits),
             total=total,
@@ -933,7 +1013,7 @@ class PostgresSearchBackend:
             has_next=has_next,
             has_prev=q.cursor is not None,
             degraded=tuple(dict.fromkeys(degraded)),
-            bands=self._band_counts(q, trigram=trigram),
+            bands=bands,
         )
 
     def _band_counts(self, q: SearchQuery, *, trigram: bool) -> tuple[BandSummary, ...]:
@@ -1000,20 +1080,21 @@ class PostgresSearchBackend:
         return count, False
 
     def facets(self, q: SearchQuery, plan: FacetPlan) -> FacetResult:
-        """Remaining-option counts, one candidate set per counted slug.
+        """Remaining-option counts, in one statement however many are asked.
 
-        Drill-down semantics mean N active facet filters cost N+1 candidate
-        sets — an honest consequence, which is why ``MAX_FACET_FIELDS`` is a
-        closed switch rather than advice. Above ``FACET_CANDIDATE_CAP`` the
-        counts come from ``TABLESAMPLE SYSTEM`` and are scaled, and the
-        answer carries ``approximate: true``: an empty panel is worse than
-        an approximate one (verdict §18.5).
+        Drill-down semantics mean a slug with an active filter of its own is
+        counted over the set without that filter, and every other slug over
+        the set with all of them: N active filters cost at most N+1 candidate
+        sets, and the number of counted slugs costs none. Above
+        ``FACET_CANDIDATE_CAP`` a set's counts come from ``TABLESAMPLE
+        SYSTEM`` and are scaled, and the answer carries ``approximate: true``:
+        an empty panel is worse than an approximate one (verdict §18.5).
         """
         self._require_postgres()
         from ..conf import search_settings
 
         cap = int(search_settings.FACET_CANDIDATE_CAP)
-        counts: dict[str, dict[str, int]] = {}
+        counts: dict[str, dict[str, int]] = {slug: {} for slug in plan.slugs}
         approximate = False
         max_candidates = 0
         # The same arm the page came from — see `_widened_arm`. Decided once
@@ -1021,19 +1102,36 @@ class PostgresSearchBackend:
         # does not change which predicate found the page.
         trigram = self._widened_arm(q)
 
-        for slug in plan.slugs:
-            drilled = q.without_facet(slug)
-            where_sql, where_params = self._where(drilled, trigram=trigram, skip_facet=slug)
-            candidates = self._count_candidates(where_sql, where_params, cap)
-            max_candidates = max(max_candidates, candidates)
-            buckets = shared.bucket_limit(plan, slug)
-            if candidates > cap:
-                approximate = True
-                counts[slug] = self._sampled_counts(
-                    slug, where_sql, where_params, cap, buckets
+        # Candidate set -> the slugs counted over it. The key is the slug
+        # whose own filter is removed, or None for the query as it stands.
+        groups: dict[str | None, list[str]] = {}
+        for slug in counts:
+            groups.setdefault(slug if slug in q.facets else None, []).append(slug)
+
+        with self._similarity_floor(trigram):
+            sets = []
+            for drilled, slugs in groups.items():
+                where_sql, where_params = self._where(
+                    q.without_facet(drilled) if drilled else q,
+                    trigram=trigram,
+                    skip_facet=drilled,
                 )
-            else:
-                counts[slug] = self._exact_counts(slug, where_sql, where_params, buckets)
+                wanted = [(slug, shared.bucket_limit(plan, slug)) for slug in slugs]
+                sets.append((where_sql, where_params, wanted))
+
+            over_cap = []
+            for candidates, buckets, candidate_set in zip(
+                *self._grouped_counts(sets, cap), sets
+            ):
+                max_candidates = max(max_candidates, candidates)
+                if candidates > cap:
+                    over_cap.append(candidate_set)
+                else:
+                    counts.update(buckets)
+
+            if over_cap:
+                approximate = True
+                counts.update(self._sampled_counts(over_cap, cap))
 
         return FacetResult(
             counts=counts,
@@ -1062,10 +1160,17 @@ class PostgresSearchBackend:
         round trips whatever the panel is made of.
         """
         self._require_postgres()
+        unbounded = replace(q, ranges=())
+        trigram = self._widened_arm(q)
+        with self._similarity_floor(trigram):
+            return self._range_bounds(unbounded, plan, trigram=trigram)
+
+    def _range_bounds(
+        self, unbounded: SearchQuery, plan: FacetPlan, *, trigram: bool
+    ) -> dict[str, tuple[Decimal, Decimal]]:
         from ..index_schema import CORE_RANGE_FIELDS
 
-        unbounded = replace(q, ranges=())
-        where_sql, where_params = self._where(unbounded, trigram=self._widened_arm(q))
+        where_sql, where_params = self._where(unbounded, trigram=trigram)
         out: dict[str, tuple[Decimal, Decimal, int]] = {}
 
         columns = [
@@ -1181,31 +1286,84 @@ class PostgresSearchBackend:
             return int(cursor.fetchone()[0])
 
     @staticmethod
-    def _exact_counts(
-        slug: str, where_sql: str, where_params: list, buckets: int
-    ) -> dict[str, int]:
-        sql = f"""
-            WITH cand AS (
-                SELECT d.facet_terms_arr AS terms FROM {_TABLE} d WHERE {where_sql}
-            )
-            SELECT t.term, count(*) AS n
-              FROM cand, unnest(cand.terms) AS t(term)
-             WHERE t.term LIKE %s
-             GROUP BY t.term
-             ORDER BY n DESC, t.term ASC
-             LIMIT %s
-        """
-        with connection.cursor() as cursor:
-            cursor.execute(sql, list(where_params) + [f"{slug}=%", buckets])
-            rows = cursor.fetchall()
-        offset = len(slug) + 1
-        return {term[offset:]: int(n) for term, n in rows}
+    def _grouped_counts(
+        sets: list, cap: int, *, sample: str = ""
+    ) -> tuple[list[int], list[dict[str, dict[str, int]]]]:
+        """One statement over several candidate sets.
 
-    @staticmethod
-    def _sampled_counts(
-        slug: str, where_sql: str, where_params: list, cap: int, buckets: int
-    ) -> dict[str, int]:
-        """Scaled ``TABLESAMPLE SYSTEM`` counts for an over-cap candidate set.
+        Each of *sets* is ``(where_sql, where_params, [(slug, buckets), …])``.
+        A set is read once, into a materialized CTE that stops at ``cap + 1``
+        rows; its size and every one of its slugs' buckets come out of that
+        CTE. A set over the cap answers its size only — unless *sample* holds
+        a ``TABLESAMPLE`` clause, when the sampled rows are all counted.
+
+        Returns ``(sizes, buckets)``, both in the order of *sets*.
+        """
+        if not sets:
+            return [], []
+        ctes: list[str] = []
+        cte_params: list = []
+        selects: list[str] = []
+        select_params: list = []
+        for index, (where_sql, where_params, wanted) in enumerate(sets):
+            limit = "" if sample else "LIMIT %s"
+            ctes.append(
+                f"c{index} AS MATERIALIZED (SELECT d.facet_terms_arr AS terms "
+                f"FROM {_TABLE} d {sample} WHERE {where_sql} {limit})"
+            )
+            cte_params.extend(where_params)
+            if not sample:
+                cte_params.append(cap + 1)
+                selects.append(
+                    f"SELECT {index} AS grp, -1 AS pos, NULL::text AS term, "
+                    f"count(*) AS n FROM c{index}"
+                )
+            values = ", ".join(["(%s::int, %s::text, %s::int)"] * len(wanted))
+            guard = "" if sample else f"WHERE (SELECT count(*) FROM c{index}) <= %s"
+            selects.append(f"""
+                SELECT {index}, r.pos, r.term, r.n
+                  FROM (
+                    SELECT s.pos, s.buckets, t.term, count(*) AS n,
+                           row_number() OVER (
+                               PARTITION BY s.pos ORDER BY count(*) DESC, t.term ASC
+                           ) AS rn
+                      FROM c{index}
+                     CROSS JOIN LATERAL unnest(c{index}.terms) AS t(term)
+                      JOIN (VALUES {values}) AS s(pos, pattern, buckets)
+                        ON t.term LIKE s.pattern
+                     {guard}
+                     GROUP BY s.pos, s.buckets, t.term
+                  ) r
+                 WHERE r.rn <= r.buckets
+            """)
+            for position, (slug, buckets) in enumerate(wanted):
+                select_params.extend([position, f"{slug}=%", buckets])
+            if not sample:
+                select_params.append(cap)
+
+        sql = (
+            "WITH "
+            + ", ".join(ctes)
+            + " "
+            + " UNION ALL ".join(selects)
+            + " ORDER BY 1, 2, 4 DESC, 3"
+        )
+        with connection.cursor() as cursor:
+            cursor.execute(sql, cte_params + select_params)
+            rows = cursor.fetchall()
+
+        sizes = [0] * len(sets)
+        buckets_by_set = [{slug: {} for slug, _ in wanted} for _, _, wanted in sets]
+        for index, position, term, n in rows:
+            if position < 0:
+                sizes[index] = int(n)
+                continue
+            slug = sets[index][2][position][0]
+            buckets_by_set[index][slug][term[len(slug) + 1 :]] = int(n)
+        return sizes, buckets_by_set
+
+    def _sampled_counts(self, sets: list, cap: int) -> dict[str, dict[str, int]]:
+        """Scaled ``TABLESAMPLE SYSTEM`` counts for over-cap candidate sets.
 
         The sample percentage is derived from the corpus size so that the
         expected sampled candidate count lands near the cap. Numbers are
@@ -1218,24 +1376,14 @@ class PostgresSearchBackend:
             corpus = max(1, int(cursor.fetchone()[0]))
         percent = max(0.1, min(100.0, 100.0 * cap / corpus))
         scale = 100.0 / percent
-        sql = f"""
-            WITH cand AS (
-                SELECT d.facet_terms_arr AS terms
-                  FROM {_TABLE} d TABLESAMPLE SYSTEM ({percent})
-                 WHERE {where_sql}
-            )
-            SELECT t.term, count(*) AS n
-              FROM cand, unnest(cand.terms) AS t(term)
-             WHERE t.term LIKE %s
-             GROUP BY t.term
-             ORDER BY n DESC, t.term ASC
-             LIMIT %s
-        """
-        with connection.cursor() as cursor:
-            cursor.execute(sql, list(where_params) + [f"{slug}=%", buckets])
-            rows = cursor.fetchall()
-        offset = len(slug) + 1
-        return {term[offset:]: int(round(int(n) * scale)) for term, n in rows}
+        _, sampled = self._grouped_counts(
+            sets, cap, sample=f"TABLESAMPLE SYSTEM ({percent})"
+        )
+        return {
+            slug: {value: int(round(n * scale)) for value, n in found.items()}
+            for buckets in sampled
+            for slug, found in buckets.items()
+        }
 
     def suggest(
         self, doc_type: str, prefix: str, *, limit: int, scope: SearchQuery | None = None
@@ -1339,7 +1487,7 @@ class PostgresSearchBackend:
              ORDER BY n DESC, d.category_path_arr ASC
              LIMIT %s
         """
-        with connection.cursor() as cursor:
+        with self._similarity_floor(trigram), connection.cursor() as cursor:
             cursor.execute(sql, list(where_params) + [limit])
             rows = cursor.fetchall()
         return [
