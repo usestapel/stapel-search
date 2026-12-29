@@ -431,9 +431,7 @@ with **its own filter removed**. Otherwise the chosen value shows N and every
 neighbour shows 0, and the panel becomes a dead end. The honest consequence
 is that N active facet filters cost N+1 candidate sets; `MAX_FACET_FIELDS = 12`
 bounds N, and the counted slugs that carry no filter share one set. All sets
-are counted in one statement (two more above `FACET_CANDIDATE_CAP`). Captions
-are separate: each vocabulary-backed group with counted values adds its
-resolver's own reads.
+are counted in one statement (two more above `FACET_CANDIDATE_CAP`).
 
 **The typo arm can use an index.** It reads `text_plain %> term` (the
 `search_doc_trgm_idx` GIN index) with `word_similarity() >= TRIGRAM_SIMILARITY`
@@ -441,7 +439,7 @@ beside it as the exact test. The operator takes its floor from
 `pg_trgm.word_similarity_threshold`, which the backend sets for its own
 transaction and puts back.
 
-**It is matched once per search.** `search()` holds `search_scope()` open (an
+**Its matches are reused within one search.** `search()` holds `search_scope()` open (an
 optional verb); inside it the backend resolves the similarity matches under the
 filters no statement drops (type, visibility, language, owner, category, geo)
 and passes their ids to the statements, which keep all their own filters. The

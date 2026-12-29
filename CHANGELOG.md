@@ -6,33 +6,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [0.18.8] — 2026-12-29
 
-Patch. No new migration, no API or settings change, same results.
+Patch. No new migration, no API or settings change.
 
 ### Fixed
 
-- **A widened search matches by similarity once.** The page, the counts, the
-  facets, the category rollup and the range bounds (and, with geo bands, both
-  band reads and both band counts) each evaluated the similarity predicate
-  again. `search()` now resolves the matching ids once and the statements read
-  `d.id = ANY(...)`; each still applies all of its own filters. The ids live
-  for that one call. The `pg_trgm` threshold is set only around the resolving
-  statement.
-- **When it applies only partly or not at all**, statements evaluate the
-  predicate as in 0.18.7:
-  - more than 20,000 similarity matches (the attempt to resolve them is then
-    one extra evaluation);
-  - two or more facet filters, or a facet filter together with a range filter
-    (several range filters count as one);
-  - one filter that no later statement drops, for example a facet filter the
-    facet plan does not count, or any facet filter with `facets=off`;
-  - a backend verb called directly, outside `search()`.
+- **A widened search can match by similarity once and reuse the matches.**
+  `search()` resolves the matching ids and its statements read `d.id = ANY(...)`,
+  each still applying all of its own filters. The ids live for that one call.
 
-  With no `facets=` in the request and one filter that the facet plan then
-  counts or bounds, the category rollup taken before the plan is known
-  evaluates its own and the rest share one: two evaluations.
-- A document indexed or edited while a search runs is matched by similarity as
-  of the resolving statement. Visibility and every filter are still read by
-  each statement.
+Results are identical to 0.18.7 for a corpus that does not change during the
+search. A document indexed or edited while a search runs is matched by
+similarity as of the resolving statement; visibility and every filter are still
+read by each statement.
 
 ### Measured
 
@@ -54,33 +39,34 @@ predicate in brackets):
 | one facet filter and one range filter, `facets=` with 2 slugs | 27 → 27 (6 → 6) |
 | one facet filter the plan does not count, no `facets=` | 19 → 19 (4 → 4) |
 
-In the same setup, a word that stays on the exact arm sends 10 statements with 2
-or with 23 requested slugs, the same in both versions.
+One evaluation, loaded machine, random text of about 1 KB per row:
 
-**What the statement count depends on.** Among other things: whether the word
-takes the similarity arm, `facets=off`, geo bands, and the number of
-vocabulary-backed facet groups that have counted values. In the setup above each
-such group added 2 statements, both made by `stapel-vocabularies`' database
-resolver while captions and term extras are read. These are unchanged from
-0.18.7.
+| rows, matching | statement | time |
+|---|---|---|
+| 1,000, 41 | similarity comparisons without `%>`, sequential scan | 233 ms |
+| 1,000, 41 | the same with `%>`, sequential scan | 250 ms |
+| 1,000, 41 | text predicate with `tsquery`, GIN indexes chosen by the planner | 24 ms |
+| 20,000, 7,397 | text predicate with `tsquery`, GIN indexes | 3.6 s |
 
-One evaluation, loaded machine, random text of about 1 KB per row. 1,000 rows,
-41 matching: PostgreSQL chose the GIN indexes by itself, 24 ms, against 233 ms
-for a sequential scan of the same words. In a sequential scan the `%>` form was
-no faster than the function comparison alone. 20,000 rows, 7,397 matching:
-3.6 s through the same indexes. Which plan a deployment gets depends on its
-texts and statistics.
+### Not improved
+
+- two or more facet filters, or a facet filter together with a range filter;
+- a facet filter the facet plan does not count;
+- more than 20,000 similarity matches: the attempt to resolve the ids is one
+  evaluation on top of 0.18.7's;
+- a backend verb called directly, outside `search()`.
+
+With one filter that the facet plan counts or bounds and no `facets=` in the
+request there are two evaluations where a category rollup is taken before the
+plan is known (the category's own plan does not fill `MAX_FACET_FIELDS` and
+`FACET_EVIDENCE_CATEGORIES` > 0), otherwise one.
 
 ### Corrections to the 0.18.7 notes
 
-- "Without another selective filter every one of its statements read the whole
-  table": a statement capped by `LIMIT` can stop before reading all of it.
-- "This release evaluates the similarity predicate fewer times per search": it
-  did so only when facets were counted.
-- "One evaluation is not faster on a table where many rows truly match, so a
-  widened search on a large table is still slow": where many rows match. Where
-  few do, one evaluation can be much faster, because the plan can then use the
-  trigram index.
+Three of its statements were broader than what was measured: "every one of its
+statements read the whole table", "evaluates the similarity predicate fewer
+times per search" and "a widened search on a large table is still slow". Read
+the measurements and the list above in their place.
 
 ## [0.18.7] — 2026-12-29
 

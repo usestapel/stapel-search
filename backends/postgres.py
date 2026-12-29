@@ -478,8 +478,8 @@ class PostgresSearchBackend:
     def _reused_ids(
         self, q: SearchQuery, fuzzy: str, fuzzy_params: list
     ) -> list[int] | None:
-        """The rows *fuzzy* matches, resolved once per search; ``None`` to
-        leave the predicate in the statement.
+        """The rows *fuzzy* matches, resolved and remembered for this search;
+        ``None`` to leave the predicate in the statement.
 
         Matched under the filters every statement of a search shares, and each
         statement still applies all of its own, so the ids can only narrow.
@@ -1168,7 +1168,7 @@ class PostgresSearchBackend:
         return count, False
 
     def facets(self, q: SearchQuery, plan: FacetPlan) -> FacetResult:
-        """Remaining-option counts, in one statement however many are asked.
+        """Remaining-option counts, without a statement per counted slug.
 
         Drill-down semantics mean a slug with an active filter of its own is
         counted over the set without that filter, and every other slug over
