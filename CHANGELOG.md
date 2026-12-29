@@ -16,11 +16,15 @@ Patch. No new migration, no API or settings change, same results.
   come from a single statement. Above `FACET_CANDIDATE_CAP` two more are sent,
   and slugs that share a candidate set now share one `TABLESAMPLE` sample.
 - **The typo arm can use the trigram index.** It compared
-  `word_similarity()` with the threshold, which no index serves, so one such
-  alternative made every statement of a widened search (a typo, a rare synonym
-  expansion) read the whole table. It now asks `%>` as well, served by
-  `search_doc_trgm_idx`; the function comparison stays as the exact test.
-  PostgreSQL still reads a small table whole.
+  `word_similarity()` with the threshold, which no index serves, so a widened
+  search (a typo, a rare synonym expansion) could use neither GIN index, and
+  without another selective filter every one of its statements read the whole
+  table. It now asks `%>` as well, served by `search_doc_trgm_idx`; the
+  function comparison stays as the exact test. PostgreSQL still reads a small
+  table whole.
+  **The limit:** this release evaluates the similarity predicate fewer times
+  per search; one evaluation is not faster on a table where many rows truly
+  match, so a widened search on a large table is still slow.
 - **`pg_trgm` is looked up once per process and database**, not once per
   predicate. Only presence is remembered: installing the extension later needs
   no restart. After *dropping* it, restart or call

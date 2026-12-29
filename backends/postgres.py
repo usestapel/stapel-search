@@ -395,7 +395,7 @@ class PostgresSearchBackend:
             # little is a search that answers a different question.
             threshold = float(search_settings.TRIGRAM_SIMILARITY)
             # A bare `word_similarity() >=` cannot use an index, and one such
-            # arm in an OR turns the whole predicate into a sequential scan.
+            # arm in an OR keeps the text predicate off both GIN indexes.
             # `%>` is served by `search_doc_trgm_idx`; the comparison stays
             # as the exact test.
             indexed = _operator_floor() is not None
