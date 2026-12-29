@@ -1795,7 +1795,8 @@ def _reuse_is_no_wider(q, plan, *, counts: bool) -> bool:
     """Whether matching once over the unfiltered scope costs no more rows
     than the statements it stands in for.
 
-    True with no facet or range filter. With exactly one, true only when a
+    True with no facet or range filter. With exactly one (all range filters
+    count as one, since the bounds drop them together), true only when a
     verb will run that drops it (a counted facet's own drill-down, the range
     bounds), because that verb reads the unfiltered scope anyway.
     """

@@ -21,12 +21,15 @@ Patch. No new migration, no API or settings change, same results.
   predicate as in 0.18.7:
   - more than 20,000 similarity matches (the attempt to resolve them is then
     one extra evaluation);
-  - two or more facet or range filters;
-  - one facet or range filter that no later statement drops, for example a
-    facet filter with `facets=off`;
-  - one filter with no `facets=` in the request: the category rollup taken
-    before the facet plan evaluates its own, so there are two evaluations;
+  - two or more facet filters, or a facet filter together with a range filter
+    (several range filters count as one);
+  - one filter that no later statement drops, for example a facet filter the
+    facet plan does not count, or any facet filter with `facets=off`;
   - a backend verb called directly, outside `search()`.
+
+  With no `facets=` in the request and one filter that the facet plan then
+  counts or bounds, the category rollup taken before the plan is known
+  evaluates its own and the rest share one: two evaluations.
 - A document indexed or edited while a search runs is matched by similarity as
   of the resolving statement. Visibility and every filter are still read by
   each statement.
@@ -45,6 +48,11 @@ predicate in brackets):
 | same word, geo bands, three vocabulary-backed groups counted | 37 → 26 (9 → 1) |
 | one facet filter, three vocabulary-backed groups counted | 33 → 26 (6 → 2) |
 | two facet filters, three vocabulary-backed groups counted | 33 → 33 (6 → 6) |
+| one range filter, or two, `facets=` with 2 slugs | 27 → 16 (6 → 1) |
+| two range filters, `facets=off` | 20 → 13 (4 → 1) |
+| two range filters, no `facets=`, three vocabulary-backed groups counted | 33 → 26 (6 → 2) |
+| one facet filter and one range filter, `facets=` with 2 slugs | 27 → 27 (6 → 6) |
+| one facet filter the plan does not count, no `facets=` | 19 → 19 (4 → 4) |
 
 In the same setup, a word that stays on the exact arm sends 10 statements with 2
 or with 23 requested slugs, the same in both versions.
