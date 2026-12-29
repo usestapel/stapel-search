@@ -4,6 +4,35 @@ All notable changes to stapel-search are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.18.7] — 2026-12-29
+
+Patch. No new migration, no API or settings change, same results.
+
+### Fixed
+
+- **Facet counting costs one statement, not two per facet.** A search with many
+  facets sent the whole candidate predicate twice for each of them. All
+  candidate sets (one, plus one per active facet filter) and all buckets now
+  come from a single statement. Above `FACET_CANDIDATE_CAP` two more are sent,
+  and slugs that share a candidate set now share one `TABLESAMPLE` sample.
+- **The typo arm can use the trigram index.** It compared
+  `word_similarity()` with the threshold, which no index serves, so one such
+  alternative made every statement of a widened search (a typo, a rare synonym
+  expansion) read the whole table. It now asks `%>` as well, served by
+  `search_doc_trgm_idx`; the function comparison stays as the exact test.
+  PostgreSQL still reads a small table whole.
+- **`pg_trgm` is looked up once per process and database**, not once per
+  predicate. Only presence is remembered: installing the extension later needs
+  no restart. After *dropping* it, restart or call
+  `stapel_search.backends.reset_backend_cache()`.
+
+### Upgrade note
+
+- Nothing to run. The index is the one migration 0002 creates; a database where
+  0002 ran without `pg_trgm` still needs the statement in the 0.18.6 note.
+- A widened search sets `pg_trgm.word_similarity_threshold` locally in a short
+  transaction (a savepoint inside yours) and restores the previous value.
+
 ## [0.18.6] — 2026-12-23
 
 Patch. No new migration, no API change.

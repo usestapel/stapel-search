@@ -429,8 +429,19 @@ over jsonb would be two lateral joins and a parse per row.
 **Drill-down is the semantics**: each facet is counted over the candidate set
 with **its own filter removed**. Otherwise the chosen value shows N and every
 neighbour shows 0, and the panel becomes a dead end. The honest consequence
-is that N active facet filters cost N+1 candidate sets — hence
-`MAX_FACET_FIELDS = 12` as a closed switch.
+is that N active facet filters cost N+1 candidate sets; `MAX_FACET_FIELDS = 12`
+bounds N, and the counted slugs that carry no filter share one set. All sets
+are counted in one statement, so the number of facets does not change the
+number of statements.
+
+**The typo arm is index-served.** It reads `text_plain %> term` (the
+`search_doc_trgm_idx` GIN index) with `word_similarity() >= TRIGRAM_SIMILARITY`
+beside it as the exact test. The operator takes its floor from
+`pg_trgm.word_similarity_threshold`, which the backend sets for its own
+transaction and puts back. The index only helps as far as it can exclude rows:
+a small table is still read whole, and a low threshold over long texts matches
+a large share of any corpus. `pg_trgm` is looked up once per process and
+database; `backends.reset_backend_cache()` forgets the answer.
 
 **The cap came from a benchmark** (`tasks/search-facet-benchmark.md`).
 A single connection stays comfortable to ~130k candidates; **eight concurrent
